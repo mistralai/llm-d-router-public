@@ -33,5 +33,7 @@ mk/261013-least-loaded-pool-saturation                # least-loaded pool aggreg
 nzt/native-sidecar                                   # native v2/v3 P/D sidecar (https://github.com/mistralai/llm-d-router-public/pull/59)
 mk/261126-pd-preserve-offload-limits                 # carry client KV offload limits through NIXL P/D (https://github.com/mistralai/llm-d-router-public/pull/80)
 
+selim/route-grpc-bidirectional-streams                # add support for grpc bidirectional requests (https://github.com/mistralai/llm-d-router-public/pull/67)
+
 codex/ciclone-runner-overlay                        # run all composed workflows on Ciclone workers
 selim/add-inflight-request-utilization-filter        # Add a new condition on the utilization filter (Same as `active-requests` but coming from metrics)
