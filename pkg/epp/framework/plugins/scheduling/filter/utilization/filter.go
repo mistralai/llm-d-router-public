@@ -42,6 +42,9 @@ const (
 	MetricRunningRequests = "running-requests"
 	// MetricWaitingQueue is the waiting queue size reported by the model server.
 	MetricWaitingQueue = "waiting-queue"
+	// MetricInFlightRequests is the sum of running count and waiting queue size reported
+	// by the model server.
+	MetricInFlightRequests = "in-flight-requests"
 	// MetricKVCacheUtilization is the KV cache usage fraction (0 to 1) reported
 	// by the model server.
 	MetricKVCacheUtilization = "kv-cache-utilization"
@@ -100,10 +103,11 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 	}
 	for _, cond := range params.Conditions {
 		switch cond.Metric {
-		case MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricKVCacheUtilization:
+		case MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricInFlightRequests, MetricKVCacheUtilization:
 		default:
-			return nil, fmt.Errorf("utilization filter condition metric must be one of %q, %q, %q, %q, got %q",
-				MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricKVCacheUtilization, cond.Metric)
+			return nil, fmt.Errorf("utilization filter condition metric must be one of %q, %q, %q, %q, %q, got %q",
+				MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricInFlightRequests,
+				MetricKVCacheUtilization, cond.Metric)
 		}
 		if cond.MaxValue == nil {
 			return nil, fmt.Errorf("utilization filter condition for %q requires maxValue", cond.Metric)
@@ -207,6 +211,8 @@ func (f *UtilizationFilter) metricValue(ctx context.Context, endpoint scheduling
 		return float64(metrics.RunningRequestsSize)
 	case MetricWaitingQueue:
 		return float64(metrics.WaitingQueueSize)
+	case MetricInFlightRequests:
+		return float64(metrics.WaitingQueueSize) + float64(metrics.RunningRequestsSize)
 	case MetricKVCacheUtilization:
 		return metrics.KVCacheUsagePercent
 	default:
