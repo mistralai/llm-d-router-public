@@ -314,6 +314,13 @@ func TestBuildErrResponse(t *testing.T) {
 			wantBody:       `{"type":"error","error":{"type":"overloaded_error","message":"no endpoints"}}`,
 		},
 		{
+			name: "Body is sent verbatim",
+			err: Error{Code: BadRequest, Msg: "too long",
+				Body: []byte(`{"error":{"message":"too long","type":"BadRequestError","param":"input_tokens","code":400}}`)},
+			wantHTTPStatus: envoyTypePb.StatusCode_BadRequest,
+			wantBody:       `{"error":{"message":"too long","type":"BadRequestError","param":"input_tokens","code":400}}`,
+		},
+		{
 			name:        "plain error returns gRPC error",
 			err:         errors.New("unknown problem"),
 			wantGRPCErr: true,
