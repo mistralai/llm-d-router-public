@@ -237,7 +237,8 @@ func (d *PrefixBasedPDDecider) disaggregate(ctx context.Context, request *schedu
 // needsRemotePrefill answers whether the request's non-cached suffix on the
 // chosen endpoint meets NonCachedTokens. Returns (false, nil) when the plugin
 // is disabled, the prompt is shorter than PromptTokens, or the prompt is
-// shorter than NonCachedTokens. A non-nil error means the endpoint's cache
+// shorter than NonCachedTokens. An untokenized prompt is sized by the byte
+// estimate and treated as uncached. A non-nil error means the endpoint's cache
 // state or the request's input length could not be read; both callers
 // soft-fail on error — disaggregate returns false, PreRequest forwards.
 //
@@ -270,6 +271,13 @@ func (d *PrefixBasedPDDecider) computeNeedsRemotePrefill(ctx context.Context, re
 		return false, errors.New("endpoint is nil")
 	}
 	inputTokens, err := getUserInputLenInTokens(request)
+	estimated := errors.Is(err, errPromptNotTokenized)
+	if estimated {
+		// Tokenization failed (e.g. a render timeout), so the prefix producers
+		// did not run either: size the prompt from its bytes, with no cached
+		// prefix, so a long prompt still gets remote prefill.
+		inputTokens, err = tokenproducer.EstimateTokenCount(ctx, request.Body)
+	}
 	if err != nil {
 		return false, fmt.Errorf("failed to get user input length in tokens: %w", err)
 	}
@@ -282,6 +290,11 @@ func (d *PrefixBasedPDDecider) computeNeedsRemotePrefill(ctx context.Context, re
 		debugLogger.Info("Input shorter than nonCachedTokens threshold, disaggregation not required",
 			"inputTokens", inputTokens, "threshold", d.config.NonCachedTokens)
 		return false, nil
+	}
+	if estimated {
+		debugLogger.Info("Prompt not tokenized, disaggregating on estimated length",
+			"inputTokens", inputTokens, "threshold", d.config.NonCachedTokens)
+		return true, nil
 	}
 	prefixInfoRaw, ok := endpoint.Get(d.prefixMatchInfoDK)
 	if !ok || prefixInfoRaw == nil {
@@ -300,16 +313,17 @@ func (d *PrefixBasedPDDecider) computeNeedsRemotePrefill(ctx context.Context, re
 	return nonCachedTokens >= d.config.NonCachedTokens, nil
 }
 
+var errPromptNotTokenized = errors.New("prompt not tokenized")
+
 // getUserInputLenInTokens returns the token count carried on the request.
-// A missing TokenizedRequest is reported as an error so the soft-fail branch
-// in PreRequest and disaggregate surfaces the tokenizer failure in the log
-// rather than silently treating an untokenized request as zero-length input.
+// A missing TokenizedRequest returns errPromptNotTokenized rather than zero, so
+// an untokenized request is never treated as zero-length input.
 func getUserInputLenInTokens(request *scheduling.InferenceRequest) (int, error) {
 	if request == nil || request.Body == nil {
 		return 0, errors.New("request or request body is nil")
 	}
 	if request.Body.TokenizedRequest == nil {
-		return 0, errors.New("prompt not tokenized")
+		return 0, errPromptNotTokenized
 	}
 	return request.Body.TokenizedRequest.TokenCount(), nil
 }

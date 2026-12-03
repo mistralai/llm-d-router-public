@@ -531,6 +531,45 @@ func TestDisaggregateNoPrefixInfo(t *testing.T) {
 	assert.False(t, decider.disaggregate(ctx, makeRequestWithTokens(100), ep))
 }
 
+// TestDisaggregate_UntokenizedPromptUsesByteEstimate covers a failed render: the
+// request has no tokens and the endpoint no prefix match info. A long prompt
+// still gets remote prefill instead of a cold decode-only prefill.
+func TestDisaggregate_UntokenizedPromptUsesByteEstimate(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	chat := func(tokens int) *scheduling.InferenceRequest {
+		return &scheduling.InferenceRequest{Body: &fwkrh.InferenceRequestBody{
+			ChatCompletions: &fwkrh.ChatCompletionsRequest{Messages: []fwkrh.Message{
+				{Role: "user", Content: fwkrh.Content{Raw: strings.Repeat("x", tokens*fwkrh.BytesPerToken)}},
+			}},
+		}}
+	}
+	tests := []struct {
+		name         string
+		promptTokens int
+		request      *scheduling.InferenceRequest
+		want         bool
+	}{
+		{name: "long chat prompt", request: chat(100), want: true},
+		{
+			name:    "long completions prompt",
+			request: completionsRequestWithPrompt(fwkrh.Prompt{Raw: strings.Repeat("x", 100*fwkrh.BytesPerToken)}),
+			want:    true,
+		},
+		{name: "chat prompt shorter than nonCachedTokens", request: chat(10), want: false},
+		{name: "chat prompt shorter than promptTokens", promptTokens: 200, request: chat(100), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{
+				NonCachedTokens: 50,
+				PromptTokens:    tt.promptTokens,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, decider.disaggregate(ctx, tt.request, makeTestEndpointBase()))
+		})
+	}
+}
+
 func TestDisaggregateWrongPrefixInfoType(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 
