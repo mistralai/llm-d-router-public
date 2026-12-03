@@ -247,6 +247,16 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrh.InferenceReque
 	return &fwkrh.TokenizedRequest{Prompts: []fwkrh.PromptTokens{{TokenIDs: packBytes(raw)}}}, nil
 }
 
+// EstimateTokenCount returns the estimate backend's token count for body: the
+// user input's bytes / BytesPerToken, or the exact count for token-ID inputs.
+func EstimateTokenCount(ctx context.Context, body *fwkrh.InferenceRequestBody) (int, error) {
+	tokens, err := estimateBackend{}.produce(ctx, body)
+	if err != nil {
+		return 0, err
+	}
+	return tokens.TokenCount(), nil
+}
+
 func estimateMultiStringCompletions(req *fwkrh.CompletionsRequest) (*fwkrh.TokenizedRequest, error) {
 	prompts := make([]fwkrh.PromptTokens, 0, len(req.Prompt.Strings))
 	for _, s := range req.Prompt.Strings {
