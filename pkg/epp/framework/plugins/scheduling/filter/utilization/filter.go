@@ -79,6 +79,7 @@ type parameters struct {
 // compile-time type assertion
 var _ scheduling.Filter = &UtilizationFilter{}
 var _ plugin.ConsumerPlugin = &UtilizationFilter{}
+var _ plugin.BodylessCapable = &UtilizationFilter{}
 
 // Factory defines the factory function for UtilizationFilter.
 func Factory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
@@ -151,6 +152,11 @@ type UtilizationFilter struct {
 // TypedName returns the typed name of the plugin.
 func (f *UtilizationFilter) TypedName() plugin.TypedName {
 	return f.typedName
+}
+
+// BodylessCompatible reports true: filtering reads only endpoint metrics and attributes.
+func (f *UtilizationFilter) BodylessCompatible() bool {
+	return true
 }
 
 // Consumes returns the in-flight load attribute when a condition uses the

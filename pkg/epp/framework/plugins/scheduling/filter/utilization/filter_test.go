@@ -309,3 +309,23 @@ func TestUtilizationFilter_Consumes(t *testing.T) {
 		}
 	})
 }
+
+// TestUtilizationFilter_BodylessRequest verifies that a bodyless request is filtered on
+// endpoint utilization alone.
+func TestUtilizationFilter_BodylessRequest(t *testing.T) {
+	filter, err := NewUtilizationFilter("", parameters{
+		Conditions: []condition{condCap(MetricActiveRequests, 5), condCap(MetricWaitingQueue, 0)},
+	})
+	require.NoError(t, err)
+	require.True(t, filter.BodylessCompatible())
+
+	bodyless := &scheduling.InferenceRequest{RequestID: "bodyless", Bodyless: true}
+	endpoints := []scheduling.Endpoint{
+		newTestEndpointWithLoad("loaded", 6),
+		newTestEndpointWithMetrics("queued", datalayer.Metrics{WaitingQueueSize: 1}),
+		newTestEndpointWithLoad("idle", 0),
+	}
+
+	kept := filter.Filter(t.Context(), bodyless, endpoints)
+	assert.Equal(t, []string{"idle"}, endpointNames(kept))
+}
