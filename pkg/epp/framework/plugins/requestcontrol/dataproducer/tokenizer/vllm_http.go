@@ -38,6 +38,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"golang.org/x/time/rate"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
@@ -94,6 +95,31 @@ type renderStatusError struct {
 
 func (e *renderStatusError) Error() string {
 	return fmt.Sprintf("vLLM render returned status %d: %s", e.StatusCode, e.Body)
+}
+
+// contextLengthMarker identifies vLLM's 400 for a request whose prompt plus
+// output budget exceeds the model's context length.
+const contextLengthMarker = "maximum context length"
+
+// contextLengthRejection maps a chat or completions render 400 for a request
+// that exceeds the model's context length to a BadRequest carrying the render's
+// body, which is the response the model server gives the same request. A body
+// cut at maxErrorBodySnippetBytes does not parse and is not mapped.
+func contextLengthRejection(err error, body *fwkrh.InferenceRequestBody) (errcommon.Error, bool) {
+	var se *renderStatusError
+	if (body.ChatCompletions == nil && body.Completions == nil) || !errors.As(err, &se) ||
+		se.StatusCode != http.StatusBadRequest || !strings.Contains(se.Body, contextLengthMarker) {
+		return errcommon.Error{}, false
+	}
+	var envelope struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(se.Body), &envelope) != nil || envelope.Error.Message == "" {
+		return errcommon.Error{}, false
+	}
+	return errcommon.Error{Code: errcommon.BadRequest, Msg: envelope.Error.Message, Body: []byte(se.Body)}, true
 }
 
 // errRenderDecode marks a 2xx render response whose body could not be decoded.

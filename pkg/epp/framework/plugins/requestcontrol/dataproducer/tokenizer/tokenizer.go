@@ -289,6 +289,7 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 	var backend tokenInputProducer
 	var backendName string
 	var endpointPicker *discoveredEndpointPicker
+	var rejectContextLength bool
 	switch {
 	case config.VLLM != nil || config.ModelName != "":
 		cfg := config.VLLM
@@ -315,6 +316,7 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 			warmupAuth: vllmWarmupAuthHeader(),
 		}
 		backendName = BackendVLLM
+		rejectContextLength = !cfg.PrefillOnly
 		endpointPicker, _ = renderer.endpointPicker.(*discoveredEndpointPicker)
 		if endpointPicker != nil && endpointPicker.config.DiscoverModelLimits {
 			go endpointPicker.watchModelLimits(ctx, renderer.client, config.ModelName)
@@ -326,10 +328,11 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 
 	typedName := plugin.TypedName{Type: PluginType, Name: name}
 	p := &Plugin{
-		typedName:   typedName,
-		backend:     backend,
-		backendName: backendName,
-		dk:          TokenizedPromptDataKey.WithNonEmptyProducerName(name),
+		typedName:           typedName,
+		backend:             backend,
+		backendName:         backendName,
+		dk:                  TokenizedPromptDataKey.WithNonEmptyProducerName(name),
+		rejectContextLength: rejectContextLength,
 	}
 	if endpointPicker != nil {
 		p.endpointDiscovery = newEndpointDiscoveryHandler(typedName, endpointPicker)
@@ -349,6 +352,9 @@ type Plugin struct {
 	backendName       string
 	dk                plugin.DataKey
 	endpointDiscovery *endpointDiscoveryHandler
+	// rejectContextLength returns a context-length render 400 as a BadRequest.
+	// Off with prefillOnly, whose render budget differs from the client's.
+	rejectContextLength bool
 }
 
 // compile-time assertions.
@@ -398,7 +404,8 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 
 // Produce derives the request's TokenizedRequest via the configured backend and
 // stores it on the body. Skips when one is already present; errors propagate to
-// the Director, which logs and continues.
+// the Director, which logs and continues, except a context-length render 400,
+// returned as a BadRequest the Director answers the client with.
 //
 // The tokenize span opens below the already-tokenized skip path, so it is
 // emitted only when the backend is actually invoked.
@@ -446,6 +453,11 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 	tp, err := p.backend.produce(ctx, request.Body)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
+		if p.rejectContextLength {
+			if rejection, ok := contextLengthRejection(err, request.Body); ok {
+				return rejection
+			}
+		}
 		return err
 	}
 	if tp == nil || tp.TokenCount() == 0 {

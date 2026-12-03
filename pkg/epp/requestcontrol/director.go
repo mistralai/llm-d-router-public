@@ -296,7 +296,12 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// Prepare per request data by running DataProducer plugins.
 	err = d.runDataProducerPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
 	if err != nil {
-		// Don't fail the request if DataProducer plugins fail.
+		// A BadRequest means a producer found the request cannot succeed;
+		// other DataProducer failures don't fail the request.
+		var e errcommon.Error
+		if errors.As(err, &e) && e.Code == errcommon.BadRequest {
+			return reqCtx, e
+		}
 		logger.Error(err, "failed to prepare per request data")
 	}
 

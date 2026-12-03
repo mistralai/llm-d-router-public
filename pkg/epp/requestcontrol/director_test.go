@@ -193,9 +193,10 @@ func (ds *mockDatastore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.En
 }
 
 type mockDataProducerPlugin struct {
-	name     string
-	produces map[fwkplugin.DataKey]any
-	consumes map[fwkplugin.DataKey]any
+	name       string
+	produces   map[fwkplugin.DataKey]any
+	consumes   map[fwkplugin.DataKey]any
+	produceErr error
 }
 
 func (m *mockDataProducerPlugin) TypedName() fwkplugin.TypedName {
@@ -212,7 +213,7 @@ func (m *mockDataProducerPlugin) Consumes() fwkplugin.DataDependencies {
 
 func (m *mockDataProducerPlugin) Produce(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	endpoints[0].Put(mockProducedDataKey, mockProducedDataType{value: 42})
-	return nil
+	return m.produceErr
 }
 
 func newMockDataProducerPlugin(name string) *mockDataProducerPlugin {
@@ -221,6 +222,12 @@ func newMockDataProducerPlugin(name string) *mockDataProducerPlugin {
 		produces: map[fwkplugin.DataKey]any{mockProducedDataKey: 0},
 		consumes: map[fwkplugin.DataKey]any{},
 	}
+}
+
+func newFailingDataProducerPlugin(name string, err error) *mockDataProducerPlugin {
+	p := newMockDataProducerPlugin(name)
+	p.produceErr = err
+	return p
 }
 
 type mockAdmissionPlugin struct {
@@ -1185,6 +1192,36 @@ func TestDirector_HandleRequest(t *testing.T) {
 			}},
 			wantErrCode:       errcommon.ServiceUnavailable,
 			wantDroppedReason: string(errcommon.RequestDroppedReasonNoEndpoints),
+		},
+		{
+			name: "data producer BadRequest rejects the request",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			dataProducerPlugin: newFailingDataProducerPlugin("rejecting-producer",
+				errcommon.Error{Code: errcommon.BadRequest, Msg: "prompt exceeds the context length"}),
+			wantErrCode: errcommon.BadRequest,
+		},
+		{
+			name: "data producer failure other than BadRequest does not fail the request",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			targetModelName:        model,
+			dataProducerPlugin: newFailingDataProducerPlugin("failing-producer",
+				errcommon.Error{Code: errcommon.Internal, Msg: "render timed out"}),
 		},
 		{
 			name: "no endpoint candidates located",

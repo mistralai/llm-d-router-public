@@ -61,6 +61,8 @@ type Error struct {
 	Code    string
 	Msg     string
 	Headers map[string]string
+	// Body, when set, is sent verbatim instead of the error envelope.
+	Body []byte
 }
 
 const (
@@ -116,8 +118,9 @@ func errorBody(apiType reqcommon.APIType, e Error, httpCode envoyTypePb.StatusCo
 }
 
 // BuildErrResponse maps an error to an Envoy ImmediateResponse with the appropriate
-// HTTP status code and a JSON body in the error envelope of apiType. If the error
-// code is not recognized, it returns a gRPC error instead of an ImmediateResponse.
+// HTTP status code and a JSON body: Error.Body when set, otherwise the error
+// envelope of apiType. If the error code is not recognized, it returns a gRPC
+// error instead of an ImmediateResponse.
 func BuildErrResponse(err error, apiType reqcommon.APIType) (*extProcPb.ProcessingResponse, error) {
 	httpCode, ok := httpCodes[CanonicalCode(err)]
 	if !ok {
@@ -125,9 +128,12 @@ func BuildErrResponse(err error, apiType reqcommon.APIType) (*extProcPb.Processi
 	}
 
 	e, _ := err.(Error)
-	body, encodeErr := errorBody(apiType, e, httpCode)
-	if encodeErr != nil {
-		return nil, status.Errorf(codes.Internal, "failed to encode error response: %v", encodeErr)
+	body := e.Body
+	if body == nil {
+		var encodeErr error
+		if body, encodeErr = errorBody(apiType, e, httpCode); encodeErr != nil {
+			return nil, status.Errorf(codes.Internal, "failed to encode error response: %v", encodeErr)
+		}
 	}
 
 	contentType := &configPb.HeaderValueOption{
