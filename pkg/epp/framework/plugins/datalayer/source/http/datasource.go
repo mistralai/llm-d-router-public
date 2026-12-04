@@ -46,8 +46,9 @@ import (
 
 var ErrExtractorTypeMismatch = errors.New("extractor type mismatch")
 
-// defaultStepTimeout bounds each Poll and each Extract independently so a slow
-// extractor cannot starve sibling extractors of their tick budget.
+// defaultStepTimeout bounds each Extract independently so a slow extractor cannot
+// starve sibling extractors of their tick budget. It also bounds Poll when the
+// caller's context has no deadline.
 const defaultStepTimeout = time.Second
 
 // HTTPDataSource is a typed polling dispatcher. T is the data type the source
@@ -272,15 +273,20 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 }
 
 // Dispatch polls the endpoint and fans the result out to every bound
-// extractor. Each step (Poll and each Extract) runs under its own
-// defaultStepTimeout so one slow extractor does not starve siblings.
+// extractor. Poll keeps the caller's deadline (the collector sets it from
+// EPP_METRICS_POLL_TIMEOUT), or defaultStepTimeout if there is none. Each
+// Extract runs under its own defaultStepTimeout so one slow extractor does not
+// starve siblings.
 //
 // Return contract: a non-nil return indicates a poll-level failure (the
 // dispatcher could not produce data). Per-extractor failures are recorded
 // in LlmdDataLayerExtractErrorsTotal and do NOT surface as a returned error.
 // This keeps the collector's poll/extract counters cleanly separated.
 func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
-	pollCtx, cancelPoll := context.WithTimeout(ctx, defaultStepTimeout)
+	pollCtx, cancelPoll := ctx, context.CancelFunc(func() {})
+	if _, ok := ctx.Deadline(); !ok {
+		pollCtx, cancelPoll = context.WithTimeout(ctx, defaultStepTimeout)
+	}
 	data, err := s.Poll(pollCtx, ep)
 	cancelPoll()
 	if err != nil {

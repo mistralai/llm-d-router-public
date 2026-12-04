@@ -31,7 +31,13 @@ import (
 )
 
 const (
-	defaultCollectionTimeout = time.Second
+	// DefaultPollTimeout bounds one dispatch of one source for one endpoint (for
+	// example a /metrics scrape and its extractors).
+	DefaultPollTimeout = time.Second
+	// PollTimeoutEnv names the environment variable that overrides DefaultPollTimeout
+	// (a Go duration such as "3s"), for model servers whose /metrics answers slowly
+	// under load. The HTTP client caps a scrape at 10s whatever the value.
+	PollTimeoutEnv = "EPP_METRICS_POLL_TIMEOUT"
 )
 
 // Ticker implements a time source for periodic invocation.
@@ -69,11 +75,13 @@ type Collector struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	done   chan struct{}
+	// timeout bounds each dispatch; DefaultPollTimeout unless the Runtime sets it.
+	timeout time.Duration
 }
 
 // NewCollector returns a new collector.
 func NewCollector() *Collector {
-	return &Collector{done: make(chan struct{})}
+	return &Collector{done: make(chan struct{}), timeout: DefaultPollTimeout}
 }
 
 // Start launches the collection goroutine.
@@ -129,7 +137,7 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 				if ctx.Err() != nil {
 					return
 				}
-				dispCtx, cancel := context.WithTimeout(ctx, defaultCollectionTimeout)
+				dispCtx, cancel := context.WithTimeout(ctx, c.timeout)
 				if err := disp.Dispatch(dispCtx, ep); err != nil {
 					tn := disp.TypedName()
 					metrics.RecordDataLayerPollError(tn.Type)

@@ -33,6 +33,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	envutil "github.com/llm-d/llm-d-router/pkg/epp/util/env"
 )
 
 var (
@@ -52,6 +53,7 @@ const (
 // Runtime manages data sources, extractors, their mapping, and endpoint lifecycle.
 type Runtime struct {
 	pollingInterval time.Duration
+	pollTimeout     time.Duration
 
 	dispatchers  *pollingDispatchers
 	notification *notificationManager
@@ -84,6 +86,7 @@ func NewRuntime(pollingInterval time.Duration) *Runtime {
 	}
 	return &Runtime{
 		pollingInterval: interval,
+		pollTimeout:     pollTimeoutFromEnv(),
 		dispatchers:     newPollingDispatchers(),
 		notification:    newNotificationManager(),
 		endpoint:        newEndpointManager(),
@@ -91,6 +94,21 @@ func NewRuntime(pollingInterval time.Duration) *Runtime {
 		collectors:      newCollectorManager(),
 		logger:          logr.Discard(),
 	}
+}
+
+// pollTimeoutFromEnv reads PollTimeoutEnv; unset, invalid or non-positive values
+// keep DefaultPollTimeout. It is read here rather than in the runner so every
+// caller of NewRuntime gets it, including pickers that build their own
+// datalayer, and as an env var rather than a flag because some picker images
+// reject flags they don't know.
+func pollTimeoutFromEnv() time.Duration {
+	logger := ctrl.Log.WithName("datalayer")
+	d := envutil.GetEnvDuration(PollTimeoutEnv, DefaultPollTimeout, logger)
+	if d <= 0 {
+		logger.Info("Ignoring non-positive poll timeout", "key", PollTimeoutEnv, "value", d)
+		return DefaultPollTimeout
+	}
+	return d
 }
 
 // Configure is called to transform the configuration information into the Runtime's
@@ -481,6 +499,7 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 	}
 
 	collector := NewCollector()
+	collector.timeout = r.pollTimeout
 	if !r.collectors.Register(key, collector) {
 		logger.V(logging.DEFAULT).Info("collector already running for endpoint", "endpoint", key)
 		return nil

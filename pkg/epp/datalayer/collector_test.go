@@ -348,3 +348,65 @@ func TestCollectorConcurrentStopRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// deadlineSource reports how much time each dispatch was given.
+type deadlineSource struct {
+	errSource
+	budgets chan time.Duration
+}
+
+func (d *deadlineSource) Dispatch(ctx context.Context, _ fwkdl.Endpoint) error {
+	deadline, _ := ctx.Deadline()
+	d.budgets <- time.Until(deadline)
+	return nil
+}
+
+func TestCollectorDispatchUsesPollTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration // 0 keeps NewCollector's default
+		want    time.Duration
+	}{
+		{name: "default", want: DefaultPollTimeout},
+		{name: "set by the runtime", timeout: 5 * time.Second, want: 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &deadlineSource{errSource: errSource{kind: "deadline"}, budgets: make(chan time.Duration, 1)}
+			c := NewCollector()
+			if tc.timeout > 0 {
+				c.timeout = tc.timeout
+			}
+			ticker := mocks.NewTicker()
+			require.NoError(t, c.Start(context.Background(), ticker, endpoint, []fwkdl.PollingDispatcher{src}))
+			defer c.Stop()
+
+			ticker.Tick()
+			select {
+			case budget := <-src.budgets:
+				assert.InDelta(t, tc.want, budget, float64(200*time.Millisecond))
+			case <-time.After(time.Second):
+				t.Fatal("no dispatch")
+			}
+		})
+	}
+}
+
+func TestNewRuntimePollTimeoutFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		want        time.Duration
+	}{
+		{name: "set", value: "3s", want: 3 * time.Second},
+		{name: "invalid", value: "soon", want: DefaultPollTimeout},
+		{name: "zero", value: "0s", want: DefaultPollTimeout},
+		{name: "negative", value: "-1s", want: DefaultPollTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(PollTimeoutEnv, tc.value)
+			assert.Equal(t, tc.want, NewRuntime(time.Second).pollTimeout)
+		})
+	}
+	t.Run("unset", func(t *testing.T) {
+		assert.Equal(t, DefaultPollTimeout, NewRuntime(time.Second).pollTimeout)
+	})
+}
