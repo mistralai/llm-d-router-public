@@ -370,3 +370,42 @@ func (o *orderedStub) Extract(ctx context.Context, in fwkdl.PollInput[int]) erro
 	o.mu.Unlock()
 	return o.stub.Extract(ctx, in)
 }
+
+// deadlineClient records the deadline of the context Poll ran under.
+type deadlineClient struct {
+	deadline    time.Time
+	hasDeadline bool
+}
+
+func (c *deadlineClient) Get(ctx context.Context, _ *url.URL, _ Addressable,
+	parser func(io.Reader) (any, error)) (any, error) {
+	c.deadline, c.hasDeadline = ctx.Deadline()
+	return parser(nil)
+}
+
+// A scrape slower than defaultStepTimeout must succeed when the caller allows
+// it (EPP_METRICS_POLL_TIMEOUT above 1s).
+func TestDispatch_PollKeepsCallerDeadline(t *testing.T) {
+	fc := &deadlineClient{}
+	s := newDS(t, "src-poll-deadline", nil)
+	s.client = fc
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*defaultStepTimeout)
+	defer cancel()
+	want, _ := ctx.Deadline()
+
+	require.NoError(t, s.Dispatch(ctx, newTestEndpoint()))
+	require.True(t, fc.hasDeadline)
+	assert.Equal(t, want, fc.deadline, "Poll must keep the caller's deadline instead of cutting it to defaultStepTimeout")
+}
+
+func TestDispatch_PollWithoutCallerDeadline_UsesStepTimeout(t *testing.T) {
+	fc := &deadlineClient{}
+	s := newDS(t, "src-poll-no-deadline", nil)
+	s.client = fc
+
+	start := time.Now()
+	require.NoError(t, s.Dispatch(context.Background(), newTestEndpoint()))
+	require.True(t, fc.hasDeadline, "Poll must still be bounded when the caller sets no deadline")
+	assert.WithinDuration(t, start.Add(defaultStepTimeout), fc.deadline, 200*time.Millisecond)
+}
