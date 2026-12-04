@@ -51,7 +51,8 @@ const (
 
 // Runtime manages data sources, extractors, their mapping, and endpoint lifecycle.
 type Runtime struct {
-	pollingInterval time.Duration
+	pollingInterval   time.Duration
+	collectionTimeout time.Duration
 
 	dispatchers  *pollingDispatchers
 	notification *notificationManager
@@ -78,18 +79,24 @@ const (
 // NewRuntime creates a new Runtime with the given polling interval.
 // If duration is <= defaultRefreshInterval, uses defaultRefreshInterval.
 func NewRuntime(pollingInterval time.Duration) *Runtime {
+	return NewRuntimeWithCollectionTimeout(pollingInterval, defaultCollectionTimeout)
+}
+
+// NewRuntimeWithCollectionTimeout sets the budget for each metrics collection.
+func NewRuntimeWithCollectionTimeout(pollingInterval, timeout time.Duration) *Runtime {
 	interval := defaultRefreshInterval
 	if pollingInterval > defaultRefreshInterval {
 		interval = pollingInterval
 	}
 	return &Runtime{
-		pollingInterval: interval,
-		dispatchers:     newPollingDispatchers(),
-		notification:    newNotificationManager(),
-		endpoint:        newEndpointManager(),
-		extractors:      newExtractorMap(),
-		collectors:      newCollectorManager(),
-		logger:          logr.Discard(),
+		pollingInterval:   interval,
+		collectionTimeout: timeout,
+		dispatchers:       newPollingDispatchers(),
+		notification:      newNotificationManager(),
+		endpoint:          newEndpointManager(),
+		extractors:        newExtractorMap(),
+		collectors:        newCollectorManager(),
+		logger:            logr.Discard(),
 	}
 }
 
@@ -480,7 +487,7 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 		return endpoint
 	}
 
-	collector := NewCollector()
+	collector := NewCollectorWithTimeout(r.collectionTimeout)
 	if !r.collectors.Register(key, collector) {
 		logger.V(logging.DEFAULT).Info("collector already running for endpoint", "endpoint", key)
 		return nil

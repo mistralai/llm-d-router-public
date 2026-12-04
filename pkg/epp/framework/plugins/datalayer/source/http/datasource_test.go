@@ -20,7 +20,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -369,4 +373,35 @@ func (o *orderedStub) Extract(ctx context.Context, in fwkdl.PollInput[int]) erro
 	*o.log = append(*o.log, o.name)
 	o.mu.Unlock()
 	return o.stub.Extract(ctx, in)
+}
+
+func TestDispatchUsesCollectionDeadlineForPoll(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(80 * time.Millisecond):
+			_, _ = w.Write([]byte("1"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+
+	parser := func(r io.Reader) (int, error) {
+		body, err := io.ReadAll(r)
+		if err != nil {
+			return 0, err
+		}
+		return strconv.Atoi(string(body))
+	}
+	s, err := NewHTTPDataSource("http", "/metrics", TLSOptions{}, "test", "test", parser)
+	require.NoError(t, err)
+	addr := strings.TrimPrefix(server.URL, "http://")
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: addr}, nil)
+
+	short, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	require.Error(t, s.Dispatch(short, ep))
+
+	long, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	require.NoError(t, s.Dispatch(long, ep))
 }
