@@ -277,6 +277,15 @@ var (
 		[]string{"extension_point", "plugin_type", "plugin_name"},
 	)
 
+	llmdRequestBodyLengthMismatches = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "request_body_length_mismatch_total",
+			Help: metricsutil.HelpMsgWithStability("Total number of requests whose received body length differs "+
+				"from their Content-Length header. They are rejected unless EPP_DISABLE_BODY_LENGTH_CHECK is true.", compbasemetrics.ALPHA),
+		},
+	)
+
 	llmdPluginDataScopeViolations = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
