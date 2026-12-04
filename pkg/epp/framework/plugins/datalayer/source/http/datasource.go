@@ -384,14 +384,18 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 
 // Dispatch polls the endpoint and fans the result out to every bound
 // extractor. Each step (Poll and each Extract) runs under its own
-// defaultStepTimeout so one slow extractor does not starve siblings.
+// collection deadline, or the default budget when called directly.
 //
 // Return contract: a non-nil return indicates a poll-level failure (the
 // dispatcher could not produce data). Per-extractor failures are recorded
 // in LlmdDataLayerExtractErrorsTotal and do NOT surface as a returned error.
 // This keeps the collector's poll/extract counters cleanly separated.
 func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
-	pollCtx, cancelPoll := context.WithTimeout(ctx, defaultStepTimeout)
+	stepTimeout := defaultStepTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		stepTimeout = time.Until(deadline)
+	}
+	pollCtx, cancelPoll := context.WithTimeout(ctx, stepTimeout)
 	data, err := s.Poll(pollCtx, ep)
 	cancelPoll()
 	if err != nil {
@@ -405,7 +409,7 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 		if ctx.Err() != nil {
 			return nil
 		}
-		extCtx, cancelExt := context.WithTimeout(ctx, defaultStepTimeout)
+		extCtx, cancelExt := context.WithTimeout(ctx, stepTimeout)
 		s.runExtractor(extCtx, ext, in)
 		cancelExt()
 	}

@@ -67,14 +67,23 @@ func (t *TimeTicker) Channel() <-chan time.Time {
 // mutate or release endpoint state immediately after Stop returns without
 // racing the collection goroutine.
 type Collector struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu      sync.Mutex
+	timeout time.Duration
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 // NewCollector returns a new collector.
 func NewCollector() *Collector {
-	return &Collector{done: make(chan struct{})}
+	return NewCollectorWithTimeout(defaultCollectionTimeout)
+}
+
+// NewCollectorWithTimeout sets the budget for one dispatcher call.
+func NewCollectorWithTimeout(timeout time.Duration) *Collector {
+	if timeout <= 0 {
+		timeout = defaultCollectionTimeout
+	}
+	return &Collector{done: make(chan struct{}), timeout: timeout}
 }
 
 // Start launches the collection goroutine.
@@ -151,7 +160,7 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 					// wrapper's Dispatch would advance it again.
 					disp = interval.PollingDispatcher
 				}
-				dispCtx, cancel := context.WithTimeout(ctx, defaultCollectionTimeout)
+				dispCtx, cancel := context.WithTimeout(ctx, c.timeout)
 				deadline, _ := dispCtx.Deadline()
 				start := time.Now()
 				err := disp.Dispatch(dispCtx, ep)

@@ -523,3 +523,9 @@ func TestCollectorConcurrentStopRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCollectionTimeoutDefaultsAndOverride(t *testing.T) {
+	assert.Equal(t, time.Second, NewCollector().timeout)
+	assert.Equal(t, 2*time.Second, NewRuntimeWithCollectionTimeout(time.Second, 2*time.Second).collectionTimeout)
+	assert.Equal(t, time.Second, NewRuntime(time.Second).collectionTimeout)
+}
