@@ -90,6 +90,17 @@ func (s *StreamingServer) SetEmitEndpointScores(enabled bool) {
 	s.emitEndpointScores = enabled
 }
 
+// DisableBodyLengthCheckEnv names the environment variable that turns off the rejection of
+// request bodies whose length differs from their Content-Length. Set it to "true" to route
+// such requests again; they are still counted and logged.
+const DisableBodyLengthCheckEnv = "EPP_DISABLE_BODY_LENGTH_CHECK"
+
+// SetDisableBodyLengthCheck turns off the rejection of request bodies whose length differs
+// from their Content-Length. Mismatches are still counted and logged. On by default.
+func (s *StreamingServer) SetDisableBodyLengthCheck(disabled bool) {
+	s.disableBodyLengthCheck = disabled
+}
+
 // SetResponders sets the plugins that may answer a request instead of routing it. They are
 // asked in the given order.
 func (s *StreamingServer) SetResponders(responders []fwkrc.Responder) {
@@ -122,6 +133,9 @@ type StreamingServer struct {
 	emitEndpointScores bool
 	// responders may answer a request instead of routing it. Empty unless set via SetResponders.
 	responders []fwkrc.Responder
+	// disableBodyLengthCheck routes request bodies whose length differs from their
+	// Content-Length instead of rejecting them. Off by default; set via SetDisableBodyLengthCheck.
+	disableBodyLengthCheck bool
 }
 
 // RequestContext stores context information during the life time of an HTTP request.
@@ -574,11 +588,12 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				// of the stream. Serving it would run inference on a different prompt.
 				if declared, ok := declaredBodyLength(reqCtx.Request.Headers); ok && declared != reqCtx.RequestSize {
 					metrics.RecordRequestBodyLengthMismatch()
-					err = errcommon.Error{
-						Code: errcommon.ServiceUnavailable,
-						Msg:  "request body has " + strconv.Itoa(reqCtx.RequestSize) + " bytes but Content-Length is " + strconv.Itoa(declared),
+					msg := "request body has " + strconv.Itoa(reqCtx.RequestSize) + " bytes but Content-Length is " + strconv.Itoa(declared)
+					if !s.disableBodyLengthCheck {
+						err = errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: msg}
+						break
 					}
-					break
+					logger.Info("Routing request despite body length mismatch, "+DisableBodyLengthCheckEnv+" is set", "reason", msg)
 				}
 
 				parser, resolveErr := s.getOrResolveParser(reqCtx)
