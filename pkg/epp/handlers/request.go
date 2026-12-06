@@ -209,3 +209,20 @@ func (s *StreamingServer) generateMetadata(endpoint string, endpointScores map[s
 		},
 	}
 }
+
+// declaredBodyLength returns the request's Content-Length. It reports false for
+// chunked requests and when the header is absent or not a valid length.
+func declaredBodyLength(headers map[string]string) (int, bool) {
+	if strings.Contains(strings.ToLower(headers["transfer-encoding"]), "chunked") {
+		return 0, false
+	}
+	value, ok := headers["content-length"]
+	if !ok {
+		return 0, false
+	}
+	length, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || length < 0 {
+		return 0, false
+	}
+	return length, true
+}
