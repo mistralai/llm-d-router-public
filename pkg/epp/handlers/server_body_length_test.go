@@ -50,6 +50,7 @@ func TestProcessRejectsBodyLengthMismatch(t *testing.T) {
 		name         string
 		headers      map[string]string
 		chunks       []string
+		disabled     bool
 		wantStatus   envoyTypePb.StatusCode
 		wantMismatch float64
 	}{
@@ -64,6 +65,14 @@ func TestProcessRejectsBodyLengthMismatch(t *testing.T) {
 			headers:      map[string]string{"content-length": fullLength},
 			chunks:       []string{head, tail},
 			wantStatus:   envoyTypePb.StatusCode_ServiceUnavailable,
+			wantMismatch: 1,
+		},
+		{
+			name:         "middle of the body missing, check disabled",
+			headers:      map[string]string{"content-length": fullLength},
+			chunks:       []string{head, tail},
+			disabled:     true,
+			wantStatus:   envoyTypePb.StatusCode_PreconditionFailed,
 			wantMismatch: 1,
 		},
 		{
@@ -82,10 +91,13 @@ func TestProcessRejectsBodyLengthMismatch(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var errorLines []string
+			var errorLines, mismatchLines []string
 			capture := funcr.New(func(prefix, args string) {
 				if strings.Contains(args, `"error"=`) {
 					errorLines = append(errorLines, prefix+" "+args)
+				}
+				if strings.Contains(args, "bytes but Content-Length is") {
+					mismatchLines = append(mismatchLines, prefix+" "+args)
 				}
 			}, funcr.Options{})
 
@@ -105,14 +117,19 @@ func TestProcessRejectsBodyLengthMismatch(t *testing.T) {
 			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			before := bodyLengthMismatches(t)
 
-			require.NoError(t, NewStreamingServer(nil, &rejectingDirector{err: directorErr}, registry, 0).Process(srv))
+			server := NewStreamingServer(nil, &rejectingDirector{err: directorErr}, registry, 0)
+			server.SetDisableBodyLengthCheck(tt.disabled)
+			require.NoError(t, server.Process(srv))
 
 			require.Len(t, srv.sentResponses, 1)
 			require.Equal(t, tt.wantStatus, srv.sentResponses[0].GetImmediateResponse().GetStatus().GetCode())
 			require.Equal(t, tt.wantMismatch, bodyLengthMismatches(t)-before)
 			require.Len(t, errorLines, 1)
 			if tt.wantMismatch > 0 {
-				require.Contains(t, errorLines[0], "request body has "+received+" bytes but Content-Length is "+fullLength)
+				require.Len(t, mismatchLines, 1)
+				require.Contains(t, mismatchLines[0], "request body has "+received+" bytes but Content-Length is "+fullLength)
+			} else {
+				require.Empty(t, mismatchLines)
 			}
 		})
 	}

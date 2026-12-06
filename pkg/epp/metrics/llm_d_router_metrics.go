@@ -281,8 +281,8 @@ var (
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "request_body_length_mismatch_total",
-			Help: metricsutil.HelpMsgWithStability("Total number of requests rejected because the received body "+
-				"length differs from the request's Content-Length header.", compbasemetrics.ALPHA),
+			Help: metricsutil.HelpMsgWithStability("Total number of requests whose received body length differs "+
+				"from their Content-Length header. They are rejected unless EPP_DISABLE_BODY_LENGTH_CHECK is true.", compbasemetrics.ALPHA),
 		},
 	)
 
