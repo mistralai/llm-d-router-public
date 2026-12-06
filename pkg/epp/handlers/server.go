@@ -569,6 +569,18 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				// Body stream complete. Capture raw size for flow control.
 				reqCtx.RequestSize = buf.Len()
 
+				// A body shorter than its Content-Length was cut in transit, for
+				// example by an Envoy ext_proc stream retry that replays only part
+				// of the stream. Serving it would run inference on a different prompt.
+				if declared, ok := declaredBodyLength(reqCtx.Request.Headers); ok && declared != reqCtx.RequestSize {
+					metrics.RecordRequestBodyLengthMismatch()
+					err = errcommon.Error{
+						Code: errcommon.ServiceUnavailable,
+						Msg:  "request body has " + strconv.Itoa(reqCtx.RequestSize) + " bytes but Content-Length is " + strconv.Itoa(declared),
+					}
+					break
+				}
+
 				parser, resolveErr := s.getOrResolveParser(reqCtx)
 				if resolveErr != nil {
 					err = errcommon.Error{Code: errcommon.BadRequest, Msg: resolveErr.Error()}

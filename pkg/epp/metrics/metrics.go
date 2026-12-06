@@ -70,6 +70,7 @@ func Register(customCollectors ...prometheus.Collector) {
 		metrics.Registry.MustRegister(llmdSchedulerAttemptsTotal)
 		metrics.Registry.MustRegister(llmdPluginProcessingLatencies)
 		metrics.Registry.MustRegister(llmdPluginDataScopeViolations)
+		metrics.Registry.MustRegister(llmdRequestBodyLengthMismatches)
 		metrics.Registry.MustRegister(llmdRequestProcessingLatency)
 		metrics.Registry.MustRegister(llmdResponseProcessingLatency)
 		metrics.Registry.MustRegister(llmdInferenceExtensionInfo)
@@ -463,6 +464,12 @@ const (
 // because the plugin did not declare the DataKey.
 func RecordPluginDataScopeViolation(extensionPoint, pluginType, pluginName, access string) {
 	llmdPluginDataScopeViolations.WithLabelValues(extensionPoint, pluginType, pluginName, access).Inc()
+}
+
+// RecordRequestBodyLengthMismatch records a request rejected because its body
+// length differs from its Content-Length header.
+func RecordRequestBodyLengthMismatch() {
+	llmdRequestBodyLengthMismatches.Inc()
 }
 
 func RecordInferenceExtensionInfo(commitSha, buildRef string) {
