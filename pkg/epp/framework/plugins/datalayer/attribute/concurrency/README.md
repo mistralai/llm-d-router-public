@@ -10,6 +10,7 @@ Captures the current real-time load of an endpoint as tracked by the EPP.
 - **Fields**:
   - `Tokens`: Number of tokens currently in-flight.
   - `Requests`: Number of requests currently in-flight.
+  - `Streams`: Number of the in-flight requests that are long-lived bidirectional streams. Zero when the producer does not track streams.
 
 ## Producers
 

@@ -1741,3 +1741,14 @@ func TestCountOnlyInputLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestInFlightLoadProducer_CrossReplicaAggregateSumsEveryField(t *testing.T) {
+	t.Parallel()
+
+	total := newTestProducer(t).CrossReplicaState().Aggregate([]any{
+		&attrconcurrency.InFlightLoad{Requests: 2, Tokens: 10, Streams: 1},
+		&attrconcurrency.InFlightLoad{Requests: 3, Tokens: 5, Streams: 2},
+		"not a load",
+	})
+	require.Equal(t, &attrconcurrency.InFlightLoad{Requests: 5, Tokens: 15, Streams: 3}, total)
+}
