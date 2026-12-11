@@ -47,6 +47,11 @@ type InFlightLoad struct {
 	// Requests is the in-flight request count this endpoint has committed to,
 	// maintained with the same lifecycle as Tokens.
 	Requests int64
+
+	// Streams is the share of Requests that are long-lived bidirectional
+	// streams, such as realtime gRPC streams. Zero when the producer does not
+	// track streams.
+	Streams int64
 }
 
 // Clone returns an independent copy of the InFlightLoad. The value-copy
