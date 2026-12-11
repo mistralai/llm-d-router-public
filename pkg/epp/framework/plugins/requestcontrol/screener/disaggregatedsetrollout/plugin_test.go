@@ -407,6 +407,23 @@ func TestPickWeightedRevision(t *testing.T) {
 	}
 }
 
+func TestRevisionDrawKeepsAffinityKeyOnGrowingRevision(t *testing.T) {
+	for i := range 1000 {
+		request := &fwksched.InferenceRequest{Headers: map[string]string{
+			reqcommon.RevisionAffinityKeyHeaderKey: fmt.Sprintf("conversation-%d", i),
+		}}
+		draw := revisionDraw(request)
+		if again := revisionDraw(request); again != draw {
+			t.Fatalf("key %d drew %v then %v", i, draw, again)
+		}
+		early := pickWeightedRevision(map[string]float64{"v1": 0.7, "v2": 0.3}, draw)
+		late := pickWeightedRevision(map[string]float64{"v1": 0.3, "v2": 0.7}, draw)
+		if early == "v2" && late != "v2" {
+			t.Fatalf("key %d left v2 as its share grew", i)
+		}
+	}
+}
+
 func TestScreenerPinnedUncoveredRevisionFailsClosed(t *testing.T) {
 	screener := newTestScreener(validConfig())
 	seedCounts(t, screener, map[string]map[string]int{

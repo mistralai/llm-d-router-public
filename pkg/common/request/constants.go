@@ -31,6 +31,11 @@ const (
 	// image). The coordinator must give every subrequest the same value so they
 	// use the same revision.
 	RevisionDecisionIDHeaderKey = "x-llm-d-revision-decision-id"
+	// RevisionAffinityKeyHeaderKey groups requests that should land on the same
+	// rollout revision, such as the turns of one conversation. Requests with the
+	// same key draw the same point of the weighted revision split, so they share
+	// a revision's prefix cache instead of alternating between revisions.
+	RevisionAffinityKeyHeaderKey = "x-llm-d-revision-affinity-key"
 	// PeerTopologyHeaderKey carries the prefill endpoint's encoded topology
 	// from the prefill EPP's response, through the coordinator, to the decode
 	// EPP's request, for topology-affinity-filter and topology-affinity-scorer
