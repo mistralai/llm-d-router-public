@@ -22,6 +22,7 @@ import (
 	"math/rand/v2"
 	"sort"
 
+	"github.com/cespare/xxhash/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -78,7 +79,7 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	// request in P/D must use the revision stamped by prefill; it must not depend
 	// on the two EPPs sharing a CrossReplicaSyncer.
 	if chosenRevision == "" {
-		chosenRevision = pickWeightedRevision(shares, rand.Float64()) //#nosec G404 -- traffic split across revisions, not security-sensitive
+		chosenRevision = pickWeightedRevision(shares, revisionDraw(request))
 		if decisionID := revisionDecisionID(request); distribution.needsCoordination && decisionID != "" && chosenRevision != "" {
 			var err error
 			chosenRevision, err = c.getOrSetRevision(ctx, decisionID, chosenRevision)
@@ -100,6 +101,17 @@ func (c *Screener) requestedRevision(request *fwksched.InferenceRequest) string 
 		return ""
 	}
 	return request.Headers[c.revisionHeaderName]
+}
+
+// revisionDraw returns the point in [0, 1) used to pick a revision from the
+// cumulative shares. A fixed point per affinity key keeps a key on one revision
+// while the shares stay put, and with two revisions it crosses over at most
+// once as the shares shift.
+func revisionDraw(request *fwksched.InferenceRequest) float64 {
+	if key := request.Headers[reqcommon.RevisionAffinityKeyHeaderKey]; key != "" {
+		return float64(xxhash.Sum64String(key)>>11) / (1 << 53)
+	}
+	return rand.Float64() //#nosec G404 -- traffic split across revisions, not security-sensitive
 }
 
 func revisionDecisionID(request *fwksched.InferenceRequest) string {

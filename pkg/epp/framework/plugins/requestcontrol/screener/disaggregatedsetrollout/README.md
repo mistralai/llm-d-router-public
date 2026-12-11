@@ -106,7 +106,11 @@ revision header, the plugin then:
 1. Removes every revision that has no Ready Pod for any required role, because
    a revision missing one role cannot serve the request.
 2. Computes a weight for each remaining revision.
-3. Randomly chooses one candidate revision using those weights.
+3. Chooses one candidate revision using those weights. The draw is random,
+   unless the request carries `x-llm-d-revision-affinity-key`; then the draw
+   is a hash of that key, so requests sharing a key, such as the turns of one
+   conversation, use one revision and its prefix cache. With two revisions, a
+   key moves to the growing revision at most once during a rollout.
 4. When Pods from multiple revisions are observed and `disableCoordination` is
    false, atomically stores or reads the revision decision through the
    configured `CrossReplicaSyncer`, keyed by `x-llm-d-revision-decision-id` or
