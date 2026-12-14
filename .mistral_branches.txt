@@ -36,3 +36,4 @@ mk/261126-pd-preserve-offload-limits                 # carry client KV offload l
 codex/ciclone-runner-overlay                        # run all composed workflows on Ciclone workers
 selim/add-inflight-request-utilization-filter        # Add a new condition on the utilization filter (Same as `active-requests` but coming from metrics)
 infeng--superfan/infeng-4722-body-length-check      # reject request bodies that do not match Content-Length (https://github.com/mistralai/llm-d-router-public/pull/86)
+selim/inflight-load-streams-upstream                 # InFlightLoad.Streams for realtime stream limits
