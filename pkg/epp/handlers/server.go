@@ -411,13 +411,18 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 
 	buf := s.bufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	defer func() {
+	releaseBuf := func() {
+		if buf == nil {
+			return
+		}
 		buf.Reset()
 		// Return to pool if capacity is within limits.
 		if buf.Cap() <= s.maxPoolBufferSize || s.maxPoolBufferSize == 0 {
 			s.bufferPool.Put(buf)
 		}
-	}()
+		buf = nil
+	}
+	defer releaseBuf()
 	var respBody []byte
 	var evictionRequestID string
 
@@ -554,6 +559,10 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		case *extProcPb.ProcessingRequest_RequestBody:
 			loggerTrace.Info("Incoming body chunk", "EoS", v.RequestBody.EndOfStream)
 			// In the stream case, we can receive multiple request bodies.
+			if buf == nil {
+				buf = s.bufferPool.Get().(*bytes.Buffer)
+				buf.Reset()
+			}
 			buf.Write(v.RequestBody.Body)
 
 			// Message is buffered, we can read and decode.
@@ -631,7 +640,10 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 						span.SetAttributes(inboundToolSnapshot.SpanAttributes(statuses)...)
 					}
 				}
-				buf.Reset()
+				// inboundBody aliases buf, so release it only after its last use
+				// above. Holding the grown buffer until the response stream ends
+				// keeps up to 2x the request body alive per in-flight request.
+				releaseBuf()
 
 				// After scheduling, look up the eviction channel for eviction support.
 				// Setting evictCh from nil to a real channel dynamically enables the
