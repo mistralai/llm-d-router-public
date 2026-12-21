@@ -532,12 +532,19 @@ func startHarness(tb testing.TB, topo topologyKind, mode routingMode) *benchHarn
 			IdleConnTimeout:     90 * time.Second,
 		})
 	case topologyLinked:
+		var trustToken string
+		var opts []gateway.Option
+		if mode != modePassthrough {
+			trustToken = "multimodalbench-in-process-trust-token"
+			opts = append(opts, gateway.WithInProcessTrustToken(trustToken))
+		}
 		rt := proxy.NewRoundTripper(eng, proxy.Config{
 			PodTransport:  podTransport,
 			BackendScheme: "http",
 			HeaderTimeout: benchRequestTimeout,
+			TrustToken:    trustToken,
 		})
-		gwClient = gateway.NewWithRoundTripper(rt, "http://in-process")
+		gwClient = gateway.NewWithRoundTripper(rt, "http://in-process", opts...)
 	default:
 		tb.Fatalf("unknown topology %q", topo)
 	}

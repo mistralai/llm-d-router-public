@@ -757,3 +757,153 @@ func TestClientReturnsRedirect(t *testing.T) {
 		t.Fatalf("got status %d, want temporary redirect", resp.StatusCode)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestClient_InProcessTrustToken(t *testing.T) {
+	t.Parallel()
+	const token = "in-process-secret-token"
+
+	t.Run("SignRequest_stamps_caller_auth_and_drops_routing_auth", func(t *testing.T) {
+		t.Parallel()
+		c := NewWithRoundTripper(http.DefaultTransport, "http://epp.local", WithInProcessTrustToken(token))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://epp.local/v1/completions", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, "spoofed-routing")
+		req.Header.Set(reqcommon.EPPProfileHeaderKey, PhaseDecode)
+		c.SignRequest(req)
+
+		if got := req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey); got != token {
+			t.Errorf("%s = %q, want %q", reqcommon.TrustedCallerAuthHeaderKey, got, token)
+		}
+		if got := req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey); got != "" {
+			t.Errorf("%s = %q, want empty (dropped)", reqcommon.TrustedRoutingAuthHeaderKey, got)
+		}
+	})
+
+	t.Run("RequestSegments_stamps_caller_auth", func(t *testing.T) {
+		t.Parallel()
+		for _, phase := range []string{PhasePrefill, PhaseEncode, PhaseDecode} {
+			t.Run(phase, func(t *testing.T) {
+				t.Parallel()
+				var gotCallerAuth, gotRoutingAuth string
+				rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					gotCallerAuth = r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey)
+					gotRoutingAuth = r.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+					}, nil
+				})
+				c := NewWithRoundTripper(rt, "http://epp.local", WithInProcessTrustToken(token))
+				resp, err := c.RequestSegments(t.Context(), http.MethodPost, reqcommon.PathCompletions, [][]byte{[]byte(`{}`)}, map[string]string{
+					reqcommon.EPPProfileHeaderKey:         phase,
+					reqcommon.TrustedRoutingAuthHeaderKey: "spoofed",
+				})
+				if err != nil {
+					t.Fatalf("RequestSegments: %v", err)
+				}
+				_ = resp.Body.Close()
+
+				if gotCallerAuth != token {
+					t.Errorf("%s = %q, want %q", reqcommon.TrustedCallerAuthHeaderKey, gotCallerAuth, token)
+				}
+				if gotRoutingAuth != "" {
+					t.Errorf("%s = %q, want empty", reqcommon.TrustedRoutingAuthHeaderKey, gotRoutingAuth)
+				}
+			})
+		}
+	})
+
+	t.Run("StreamGRPC_and_StreamGRPCUnsigned_stamp_caller_auth", func(t *testing.T) {
+		t.Parallel()
+		for _, unsigned := range []bool{false, true} {
+			name := "signed"
+			if unsigned {
+				name = "unsigned_preserves_disagg_revision"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				var gotCallerAuth, gotRoutingAuth, gotDisaggRev, gotProfile string
+				rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					gotCallerAuth = r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey)
+					gotRoutingAuth = r.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
+					gotDisaggRev = r.Header.Get(reqcommon.DisaggregatedRevisionHeaderKey)
+					gotProfile = r.Header.Get(reqcommon.EPPProfileHeaderKey)
+					h := make(http.Header)
+					h.Set("Content-Type", "application/grpc")
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     h,
+						Trailer:    http.Header{"Grpc-Status": []string{"0"}},
+						Body:       io.NopCloser(bytes.NewReader(nil)),
+					}, nil
+				})
+				c := NewWithRoundTripper(rt, "http://epp.local", WithInProcessTrustToken(token))
+				headers := map[string]string{
+					reqcommon.EPPProfileHeaderKey:            PhaseEncode,
+					reqcommon.DisaggregatedRevisionHeaderKey: "rev-42",
+					reqcommon.TrustedRoutingAuthHeaderKey:    "spoofed-routing",
+				}
+				var (
+					resp *http.Response
+					err  error
+				)
+				if unsigned {
+					resp, err = c.StreamGRPCUnsigned(t.Context(), "/vllm.grpc.engine.VllmEngine/Generate", headers, []byte{1, 2, 3})
+				} else {
+					resp, err = c.StreamGRPC(t.Context(), "/vllm.grpc.engine.VllmEngine/Generate", headers, []byte{1, 2, 3})
+				}
+				if err != nil {
+					t.Fatalf("StreamGRPC(unsigned=%t): %v", unsigned, err)
+				}
+				_ = resp.Body.Close()
+
+				if gotCallerAuth != token {
+					t.Errorf("%s = %q, want %q", reqcommon.TrustedCallerAuthHeaderKey, gotCallerAuth, token)
+				}
+				if gotDisaggRev != "rev-42" {
+					t.Errorf("%s = %q, want %q", reqcommon.DisaggregatedRevisionHeaderKey, gotDisaggRev, "rev-42")
+				}
+				if gotProfile != PhaseEncode {
+					t.Errorf("%s = %q, want %q", reqcommon.EPPProfileHeaderKey, gotProfile, PhaseEncode)
+				}
+				if !unsigned && gotRoutingAuth != "" {
+					t.Errorf("%s = %q, want empty on signed call", reqcommon.TrustedRoutingAuthHeaderKey, gotRoutingAuth)
+				}
+			})
+		}
+	})
+
+	t.Run("passthrough_via_Transport_remains_untrusted", func(t *testing.T) {
+		t.Parallel()
+		var gotCallerAuth string
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotCallerAuth = r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+			}, nil
+		})
+		c := NewWithRoundTripper(rt, "http://epp.local", WithInProcessTrustToken(token))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://epp.local/v1/completions", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := c.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatalf("Transport().RoundTrip: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		if gotCallerAuth != "" {
+			t.Errorf("passthrough Transport() stamped %s = %q, want empty", reqcommon.TrustedCallerAuthHeaderKey, gotCallerAuth)
+		}
+	})
+}

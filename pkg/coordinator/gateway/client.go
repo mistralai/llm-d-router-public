@@ -51,12 +51,23 @@ func WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) Option {
 	}
 }
 
+// WithInProcessTrustToken attaches a process-local trust token for in-process
+// routing through proxy.RoundTripper. Every pipeline call, including
+// StreamGRPCUnsigned, stamps x-llm-d-trusted-caller-auth with token and drops
+// x-llm-d-trusted-routing-auth without computing HMAC signatures.
+func WithInProcessTrustToken(token string) Option {
+	return func(c *Client) {
+		c.inProcessTrustToken = token
+	}
+}
+
 // Client is an HTTP client configured for persistent connections to the Inference Gateway.
 type Client struct {
-	httpClient        *http.Client
-	baseURL           string
-	trustedCallerAuth *reqcommon.TrustedCallerAuth
-	inProcess         bool
+	httpClient          *http.Client
+	baseURL             string
+	trustedCallerAuth   *reqcommon.TrustedCallerAuth
+	inProcessTrustToken string
+	inProcess           bool
 }
 
 // New creates a Client from a GatewayConfig, constructing an http.Transport
@@ -135,9 +146,15 @@ func (c *Client) IsInProcess() bool {
 }
 
 // SignRequest authenticates the profile and wire body, and signs captured
-// routing metadata when present. Without a signer it removes both auth headers.
+// routing metadata when present. With an in-process trust token it stamps the
+// process token on x-llm-d-trusted-caller-auth and drops
+// x-llm-d-trusted-routing-auth. Without either option it removes both headers.
 func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
 	c.signRoutingHeaders(req, bodySegments...)
+	if c.inProcessTrustToken != "" {
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.inProcessTrustToken)
+		return
+	}
 	if c.trustedCallerAuth == nil {
 		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
 		return
@@ -149,6 +166,9 @@ func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
 func (c *Client) signRoutingHeaders(req *http.Request, bodySegments ...[]byte) {
 	routing := req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
 	req.Header.Del(reqcommon.TrustedRoutingAuthHeaderKey)
+	if c.inProcessTrustToken != "" {
+		return
+	}
 	// url.Values.Encode escapes ';', so a ';' marks a caller-supplied proof
 	// rather than routing metadata from PhaseRequestHeaders.
 	if c.trustedCallerAuth != nil && routing != "" && !strings.Contains(routing, ";") {
@@ -279,7 +299,11 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 	if sign {
 		c.SignRequest(req, segments...)
 	} else {
-		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		if c.inProcessTrustToken != "" {
+			req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.inProcessTrustToken)
+		} else {
+			req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		}
 		c.signRoutingHeaders(req, segments...)
 	}
 
