@@ -110,6 +110,7 @@ type call struct {
 	grpc    bool
 
 	body        []byte
+	segs        [][]byte
 	bodyLen     int64
 	bodyRead    bool
 	reserved    int64
@@ -158,7 +159,39 @@ func (c *call) run() (*http.Response, error) {
 		return c.send(action.Decision)
 	}
 
-	if segs, ok := reqcommon.SegmentedBody(c.req); ok {
+	segs, hasSegs := reqcommon.SegmentedBody(c.req)
+	if parsed := reqcommon.ParsedRequestBodyFromContext(c.req.Context()); parsed != nil &&
+		c.sess.CanUseParsedRequest(c.callCtx, parsed.Payload) {
+		bodyLen := c.req.ContentLength
+		if hasSegs {
+			bodyLen = reqcommon.SegmentsLen(segs)
+		} else if parsed.WireSize > 0 {
+			bodyLen = parsed.WireSize
+		}
+		if bodyLen >= 0 && (hasSegs || c.req.GetBody != nil) {
+			if limit := c.rt.engine.MaxRequestBodySize(); limit > 0 && bodyLen > int64(limit) {
+				err := c.rt.engine.CheckRequestBodySize(0, limit+1)
+				c.sess.RecordError(err)
+				c.closeReqBody()
+				return c.fail(err)
+			}
+			c.segs = segs
+			c.bodyLen = bodyLen
+			c.bodyRead = true
+			c.closeReqBody()
+			decision, err := c.sess.OnParsedRequest(c.callCtx, parsed.Payload, bodyLen, nil)
+			if err != nil {
+				return c.fail(err)
+			}
+			if decision.Kind == engine.DecisionLocalReply {
+				c.sess.MarkAnswered()
+				return c.reply(decision.LocalReply), nil
+			}
+			return c.send(&decision)
+		}
+	}
+
+	if hasSegs {
 		if err := c.loadSegmentedBody(segs); err != nil {
 			c.sess.RecordError(err)
 			c.closeReqBody()
@@ -383,6 +416,9 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	var up *uploadBody
 	switch {
 	case d.MutatedBody != nil:
+		if !c.bodyRead {
+			c.closeReqBody()
+		}
 		up = c.attach(out, d.MutatedBody)
 	case c.bodyRead && c.req.GetBody != nil:
 		// The caller's body is in memory, so the copy can go before the send.
@@ -393,10 +429,23 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 			return nil, fmt.Errorf("replaying request body: %w", err)
 		}
 		out.Body, out.GetBody, out.ContentLength = body, c.req.GetBody, n
+	case c.bodyRead && len(c.segs) > 0:
+		n := c.bodyLen
+		c.releaseBody()
+		segs := c.segs
+		if len(segs) == 1 {
+			out.Body = io.NopCloser(bytes.NewReader(segs[0]))
+			out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(segs[0])), nil }
+		} else {
+			out.Body = io.NopCloser(reqcommon.NewSegmentsReader(segs))
+			out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(reqcommon.NewSegmentsReader(segs)), nil }
+		}
+		out.ContentLength = n
 	case c.bodyRead:
 		up = c.attach(out, c.body)
 	}
 	c.body = nil
+	c.segs = nil
 
 	c.sess.MarkRequestSent()
 	resp, err := c.rt.cfg.PodTransport.RoundTrip(out)

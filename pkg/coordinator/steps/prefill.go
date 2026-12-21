@@ -111,12 +111,13 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	logger.V(logutil.DEFAULT).Info("sending request", "path", path)
 
 	resp, err := postToGateway(withPrefillPreTokenizedPrompt(ctx, s.gwClient, reqCtx, body), logger, s.gwClient, gatewayRequest{
-		logMsg:   "request body",
-		step:     PrefillStepName,
-		upstream: coordmetrics.UpstreamPrefill,
-		path:     path,
-		body:     bodySegments,
-		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
+		logMsg:     "request body",
+		step:       PrefillStepName,
+		upstream:   coordmetrics.UpstreamPrefill,
+		path:       path,
+		body:       bodySegments,
+		parsedBody: body,
+		headers:    gatewayHeaders(reqCtx, gateway.PhasePrefill),
 	})
 	if err != nil {
 		return err

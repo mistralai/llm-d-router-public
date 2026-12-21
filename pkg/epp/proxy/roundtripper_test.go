@@ -19,6 +19,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
@@ -81,6 +82,7 @@ type director struct {
 	drop      string
 	waitQueue bool
 	evictions *eviction.EvictionRegistry
+	mutate    func(reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody)
 
 	mu            sync.Mutex
 	trusted       bool
@@ -89,15 +91,15 @@ type director struct {
 	requestSize   int
 	onRequestHook func()
 	item          *fwkfc.EvictionItem
-	queueDone  bool
-	ends       int
-	cause      fwkrh.TerminationCause
-	grpcStatus string
-	traceID    string
-	baggage    string
+	queueDone     bool
+	ends          int
+	cause         fwkrh.TerminationCause
+	grpcStatus    string
+	traceID       string
+	baggage       string
 }
 
-func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.mu.Lock()
 	d.trusted = reqCtx.TrustedCaller
 	d.headers = maps.Clone(reqCtx.Request.Headers)
@@ -109,6 +111,9 @@ func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.Req
 	d.mu.Unlock()
 	if hook != nil {
 		hook()
+	}
+	if d.mutate != nil {
+		d.mutate(reqCtx, body)
 	}
 	if d.waitQueue {
 		<-ctx.Done()
@@ -913,4 +918,190 @@ func TestRoundTrip_MultiSegmentJoinsUnderBudgetAndReplaysSegments(t *testing.T) 
 	require.Equal(t, total, budgetDuringHandle, "joined multi-segment body must reserve budget during parse")
 	require.Equal(t, int64(0), budgetAtUpstream, "joined copy must be released before upstream send when GetBody replays segments")
 	require.Equal(t, int64(0), eng.RequestBodyBudget().UsedBytes())
+}
+
+func TestRoundTrip_ParsedRequestZeroJoinMultiSegment(t *testing.T) {
+	t.Parallel()
+	var gotBody []byte
+	var gotCL int64
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCL = r.ContentLength
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer pod.Close()
+
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+	eng := newEngine(t, d, engine.Config{
+		MaxRequestBodySize: 1 << 20,
+		// Smaller than the multi-segment body: proves parsed reuse neither joins
+		// segments nor reserves duplicate body budget.
+		RequestBodyMemoryLimit: 16,
+	})
+	var budgetDuringHandle int64 = -1
+	var rawBodyDuringHandle []byte
+	d.onRequestHook = func() {
+		budgetDuringHandle = eng.RequestBodyBudget().UsedBytes()
+		rawBodyDuringHandle = d.rawBody
+	}
+
+	const trustToken = "in-process-trust"
+	rt := NewRoundTripper(eng, Config{
+		PodTransport: pod.Client().Transport,
+		TrustToken:   trustToken,
+	})
+
+	parsedMap := map[string]any{
+		"model":    "client-model",
+		"messages": json.RawMessage(`[{"role":"user","content":"hi"}]`),
+	}
+	segs := [][]byte{
+		[]byte(`{"model":"client-model",`),
+		[]byte(`"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	total := reqcommon.SegmentsLen(segs)
+	ctx := reqcommon.WithParsedRequestBody(t.Context(), &reqcommon.ParsedRequestBody{
+		Payload:  parsedMap,
+		WireSize: total,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, nil)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+	reqcommon.SetSegmentedBody(req, segs)
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, total, gotCL)
+	require.Equal(t, chatBody, gotBody)
+	require.Equal(t, int64(0), budgetDuringHandle, "parsed reuse must not reserve body budget")
+	require.Nil(t, rawBodyDuringHandle, "parsed reuse must not join multi-segment body into RawBody")
+	require.Equal(t, int64(0), eng.RequestBodyBudget().UsedBytes())
+}
+
+func TestRoundTrip_ParsedRequestFallbackAndSizeLimit(t *testing.T) {
+	t.Parallel()
+	var gotBody []byte
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer pod.Close()
+
+	const trustToken = "in-process-trust"
+	parsedMap := map[string]any{
+		"model":    "client-model",
+		"messages": json.RawMessage(`[{"role":"user","content":"hi"}]`),
+	}
+
+	t.Run("untrusted_falls_back_to_OnRequestBody", func(t *testing.T) {
+		d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+		eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport, TrustToken: trustToken})
+
+		ctx := reqcommon.WithParsedRequestBody(t.Context(), &reqcommon.ParsedRequestBody{
+			Payload:  parsedMap,
+			WireSize: int64(len(chatBody)),
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, nil)
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		reqcommon.SetSegmentedBody(req, [][]byte{chatBody})
+
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, chatBody, gotBody)
+		require.NotNil(t, d.rawBody, "untrusted caller must fall back to OnRequestBody")
+	})
+
+	t.Run("oversized_parsed_request_returns_413", func(t *testing.T) {
+		d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+		eng := newEngine(t, d, engine.Config{MaxRequestBodySize: len(chatBody) - 1})
+		rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport, TrustToken: trustToken})
+
+		ctx := reqcommon.WithParsedRequestBody(t.Context(), &reqcommon.ParsedRequestBody{
+			Payload:  parsedMap,
+			WireSize: int64(len(chatBody)),
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, nil)
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+		reqcommon.SetSegmentedBody(req, [][]byte{chatBody})
+
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+	})
+
+	t.Run("mutated_parsed_request_forwards_new_body_without_mutating_caller_map", func(t *testing.T) {
+		var mutatedGotBody []byte
+		var mutatedGotCL int64
+		mutPod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mutatedGotCL = r.ContentLength
+			var err error
+			mutatedGotBody, err = io.ReadAll(r.Body)
+			require.NoError(t, err)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[]}`))
+		}))
+		defer mutPod.Close()
+
+		d := &director{
+			pod: podEndpoint(t, mutPod.Listener.Addr().String()),
+			mutate: func(reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) {
+				body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
+					m["model"] = "rewritten-model"
+				})
+				raw, err := body.WirePayload().(fwkrequest.Marshaler).Marshal()
+				require.NoError(t, err)
+				reqCtx.Request.RawBody = raw
+				reqCtx.RequestSize = len(raw)
+			},
+		}
+		eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: mutPod.Client().Transport, TrustToken: trustToken})
+
+		sharedMap := map[string]any{
+			"model":    "client-model",
+			"messages": json.RawMessage(`[{"role":"user","content":"hi"}]`),
+		}
+		ctx := reqcommon.WithParsedRequestBody(t.Context(), &reqcommon.ParsedRequestBody{
+			Payload:  sharedMap,
+			WireSize: int64(len(chatBody)),
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, nil)
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+		reqcommon.SetSegmentedBody(req, [][]byte{chatBody})
+
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, int64(len(mutatedGotBody)), mutatedGotCL)
+		var wire map[string]any
+		require.NoError(t, json.Unmarshal(mutatedGotBody, &wire))
+		require.Equal(t, "rewritten-model", wire["model"])
+		require.Equal(t, "client-model", sharedMap["model"], "caller map must remain unchanged")
+	})
 }
