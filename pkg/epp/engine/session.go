@@ -884,9 +884,17 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		// mutating it in place, so inboundBody safely aliases body without copying.
 		apiType, hasToolCallingAPI = toolCallingAPIForPath(fwkrequest.GetRequestPath(s.Request.Headers))
 	}
-	before := time.Now()
-	parseResult, parseErr := parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
-	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	var (
+		parseResult *fwkrh.ParseResult
+		parseErr    error
+	)
+	if envResult, ok := s.tryParseEnvelope(ctx, parser, s.Request.RawBody); ok {
+		parseResult = envResult
+	} else {
+		before := time.Now()
+		parseResult, parseErr = parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
+		metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	}
 
 	var inboundToolSnapshot toolcalling.RequestSnapshot
 	hasInboundToolSnapshot := false
