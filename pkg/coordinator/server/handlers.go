@@ -354,31 +354,55 @@ var inspectedRequestFields = map[string]struct{}{
 	"features":                    {},
 }
 
-// readBodyInitialCap bounds the first buffer allocated from a client-declared
-// Content-Length. A stalled upload then cannot reserve up to maxRequestBodySize
-// before sending bytes. The extra byte lets an exact 1 MB body hit EOF without
-// growing.
-const readBodyInitialCap = config.BytesPerMB + 1
+const (
+	// readBodyInitialCap bounds the first buffer allocated from a client-declared
+	// Content-Length. A stalled upload then cannot reserve up to maxRequestBodySize
+	// before sending bytes. The extra byte lets an exact 1 MB body hit EOF without
+	// growing.
+	readBodyInitialCap = config.BytesPerMB + 1
+
+	// readBodyUnknownInitialCap matches io.ReadAll's starting buffer when
+	// Content-Length is absent or exceeds maxBytes.
+	readBodyUnknownInitialCap = 512
+)
 
 // readRequestBody reads at most maxBytes+1 bytes from r. When contentLength is
-// positive and at most maxBytes, it pre-sizes the buffer up to
-// readBodyInitialCap and grows toward contentLength+1 as bytes arrive. When a
-// read fails, it returns the bytes read before the error.
+// positive and at most maxBytes, it allocates up to readBodyInitialCap upfront
+// and, once that initial window fills with arriving bytes, grows directly to
+// contentLength+1 in one step instead of repeatedly doubling. When
+// contentLength is unknown or exceeds maxBytes, growth still caps at maxBytes+1
+// so a large body never doubles to 2*maxBytes. When a read fails, it returns
+// the bytes read before the error.
 func readRequestBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
-	limit := maxBytes + 1
-	if contentLength <= 0 || contentLength > maxBytes || maxBytes >= int64(math.MaxInt) {
+	if maxBytes < 0 || maxBytes >= int64(math.MaxInt) {
+		limit := maxBytes + 1
+		if maxBytes < 0 {
+			limit = 0
+		}
 		return io.ReadAll(io.LimitReader(r, limit))
 	}
 
+	limit := maxBytes + 1
 	lr := io.LimitedReader{R: r, N: limit}
-	target := contentLength + 1
-	buf := make([]byte, 0, min(target, readBodyInitialCap))
+
+	var target int64
+	var initialCap int64
+	if contentLength > 0 && contentLength <= maxBytes {
+		target = contentLength + 1
+		initialCap = min(target, readBodyInitialCap)
+	} else {
+		initialCap = min(limit, readBodyUnknownInitialCap)
+	}
+
+	buf := make([]byte, 0, initialCap)
 	for {
 		if len(buf) == cap(buf) {
-			growBy := min(int64(cap(buf)), limit-int64(cap(buf)))
-			nextCap := int64(cap(buf)) + growBy
+			var nextCap int64
 			if int64(len(buf)) < target {
-				nextCap = min(nextCap, target)
+				nextCap = target
+			} else {
+				growBy := min(int64(cap(buf)), limit-int64(cap(buf)))
+				nextCap = int64(cap(buf)) + growBy
 			}
 			grown := make([]byte, len(buf), nextCap)
 			copy(grown, buf)

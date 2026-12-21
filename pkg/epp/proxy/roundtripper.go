@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -109,6 +110,7 @@ type call struct {
 	grpc    bool
 
 	body        []byte
+	bodyLen     int64
 	bodyRead    bool
 	reserved    int64
 	reservation *engine.RequestBodyReservation
@@ -156,27 +158,35 @@ func (c *call) run() (*http.Response, error) {
 		return c.send(action.Decision)
 	}
 
-	if err := c.rt.engine.CheckRequestBodyHeaderLimits(c.sess.Request.Headers); err != nil {
-		c.sess.RecordError(err)
-		c.closeReqBody()
-		return c.fail(err)
-	}
-	engineErr, readErr, err := c.awaitBody()
-	if err != nil {
-		return nil, err
-	}
-	if readErr != nil {
-		if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
-			return nil, c.timeoutError()
+	if segs, ok := reqcommon.SegmentedBody(c.req); ok {
+		if err := c.loadSegmentedBody(segs); err != nil {
+			c.sess.RecordError(err)
+			c.closeReqBody()
+			return c.fail(err)
 		}
-		if c.req.Context().Err() == nil {
-			c.sess.RecordError(readErr)
+	} else {
+		if err := c.rt.engine.CheckRequestBodyHeaderLimits(c.sess.Request.Headers); err != nil {
+			c.sess.RecordError(err)
+			c.closeReqBody()
+			return c.fail(err)
 		}
-		return nil, fmt.Errorf("reading request body: %w", readErr)
-	}
-	if engineErr != nil {
-		c.sess.RecordError(engineErr)
-		return c.fail(engineErr)
+		engineErr, readErr, err := c.awaitBody()
+		if err != nil {
+			return nil, err
+		}
+		if readErr != nil {
+			if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
+				return nil, c.timeoutError()
+			}
+			if c.req.Context().Err() == nil {
+				c.sess.RecordError(readErr)
+			}
+			return nil, fmt.Errorf("reading request body: %w", readErr)
+		}
+		if engineErr != nil {
+			c.sess.RecordError(engineErr)
+			return c.fail(engineErr)
+		}
 	}
 
 	bodyCtx := c.callCtx
@@ -194,6 +204,51 @@ func (c *call) run() (*http.Response, error) {
 		return c.reply(decision.LocalReply), nil
 	}
 	return c.send(&decision)
+}
+
+// loadSegmentedBody prepares an in-memory body installed by
+// reqcommon.SetSegmentedBody without streaming through awaitBody. A single
+// segment aliases the caller's slice directly and skips duplicate budget
+// accounting; multiple segments are joined into one exact-sized buffer under
+// the request body budget.
+func (c *call) loadSegmentedBody(segs [][]byte) error {
+	total := reqcommon.SegmentsLen(segs)
+	if limit := c.rt.engine.MaxRequestBodySize(); limit > 0 && total > int64(limit) {
+		return c.rt.engine.CheckRequestBodySize(0, limit+1)
+	}
+	switch len(segs) {
+	case 0:
+		c.body = nil
+		c.bodyLen = 0
+		c.bodyRead = true
+		c.closeReqBody()
+		return nil
+	case 1:
+		c.body = segs[0]
+		c.bodyLen = total
+		c.bodyRead = true
+		c.closeReqBody()
+		return nil
+	default:
+		if total > math.MaxInt {
+			return errcommon.Error{Code: errcommon.PayloadTooLarge, Msg: "request body too large"}
+		}
+		added, reserveErr := c.rt.engine.ReserveRequestBodyChunk(0, int(total))
+		if reserveErr != nil {
+			return reserveErr
+		}
+		joined := make([]byte, int(total))
+		off := 0
+		for _, seg := range segs {
+			off += copy(joined[off:], seg)
+		}
+		c.body = joined
+		c.bodyLen = total
+		c.reserved = added
+		c.bodyRead = true
+		c.closeReqBody()
+		return nil
+	}
 }
 
 // bodyRead is the result of readBody. engineErr is a limit the engine answers;
@@ -225,7 +280,7 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 	select {
 	case r := <-done:
 		c.closeReqBody()
-		c.body, c.reserved = r.body, r.reserved
+		c.body, c.bodyLen, c.reserved = r.body, int64(len(r.body)), r.reserved
 		return r.engineErr, r.readErr, nil
 	case <-c.ctx.Done():
 		// An HTTP/1 server body blocks Close behind a pending Read.
@@ -331,7 +386,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 		up = c.attach(out, d.MutatedBody)
 	case c.bodyRead && c.req.GetBody != nil:
 		// The caller's body is in memory, so the copy can go before the send.
-		n := int64(len(c.body))
+		n := c.bodyLen
 		c.releaseBody()
 		body, err := c.req.GetBody()
 		if err != nil {
