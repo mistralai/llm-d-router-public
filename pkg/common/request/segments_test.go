@@ -21,7 +21,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -182,4 +185,173 @@ func TestJoinSegments(t *testing.T) {
 	if string(gotMulti) != "abcdef" {
 		t.Fatalf("JoinSegments(multi) = %q, want %q", gotMulti, "abcdef")
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestSegmentedBody(t *testing.T) {
+	t.Run("single_segment_zero_copy_and_zero_alloc", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		single := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+		SetSegmentedBody(req, [][]byte{nil, single, {}})
+
+		segs, ok := SegmentedBody(req)
+		if !ok {
+			t.Fatal("SegmentedBody returned ok=false, want true")
+		}
+		if len(segs) != 1 || &segs[0][0] != &single[0] || len(segs[0]) != len(single) {
+			t.Fatalf("SegmentedBody returned %v, want exact alias of single segment", segs)
+		}
+
+		allocs := testing.AllocsPerRun(50, func() {
+			s, ok := SegmentedBody(req)
+			if !ok || len(s) != 1 {
+				t.Fatalf("SegmentedBody = (%d, %v)", len(s), ok)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("SegmentedBody single-segment allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("multi_segment_filters_empty_and_zero_alloc", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		a, b, c := []byte(`{"a":`), []byte(`1`), []byte(`}`)
+		SetSegmentedBody(req, [][]byte{nil, a, {}, b, c})
+
+		segs, ok := SegmentedBody(req)
+		if !ok {
+			t.Fatal("SegmentedBody returned ok=false, want true")
+		}
+		if len(segs) != 3 || &segs[0][0] != &a[0] || &segs[1][0] != &b[0] || &segs[2][0] != &c[0] {
+			t.Fatalf("SegmentedBody did not preserve exact non-empty segment slices")
+		}
+
+		allocs := testing.AllocsPerRun(50, func() {
+			s, ok := SegmentedBody(req)
+			if !ok || len(s) != 3 {
+				t.Fatalf("SegmentedBody = (%d, %v)", len(s), ok)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("SegmentedBody multi-segment allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("empty_segments", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		SetSegmentedBody(req, [][]byte{nil, {}})
+
+		segs, ok := SegmentedBody(req)
+		if !ok || len(segs) != 0 {
+			t.Fatalf("SegmentedBody(empty) = (%v, %v), want (nil, true)", segs, ok)
+		}
+	})
+
+	t.Run("survives_reverse_proxy_body_wrapping", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			segs [][]byte
+		}{
+			{name: "single", segs: [][]byte{[]byte(`{"model":"m"}`)}},
+			{name: "multi", segs: [][]byte{[]byte(`{"model":`), []byte(`"m"}`)}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodPost, "http://example.invalid/v1/chat/completions", nil)
+				if err != nil {
+					t.Fatalf("NewRequest: %v", err)
+				}
+				SetSegmentedBody(req, tc.segs)
+
+				var gotSegs [][]byte
+				var gotOK bool
+				rp := &httputil.ReverseProxy{
+					Director: func(*http.Request) {},
+					Transport: roundTripFunc(func(out *http.Request) (*http.Response, error) {
+						gotSegs, gotOK = SegmentedBody(out)
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       http.NoBody,
+						}, nil
+					}),
+				}
+				rp.ServeHTTP(httptest.NewRecorder(), req)
+
+				if !gotOK || len(gotSegs) != len(tc.segs) {
+					t.Fatalf("through ReverseProxy: got (%d, %v), want (%d, true)", len(gotSegs), gotOK, len(tc.segs))
+				}
+				for i := range tc.segs {
+					if &gotSegs[i][0] != &tc.segs[i][0] {
+						t.Errorf("segment %d copied across ReverseProxy", i)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_read_or_replaced_or_plain_bodies", func(t *testing.T) {
+		plain := httptest.NewRequest(http.MethodPost, "http://example.invalid/", strings.NewReader(`{"model":"m"}`))
+		if _, ok := SegmentedBody(plain); ok {
+			t.Error("plain request should not report SegmentedBody")
+		}
+		if _, ok := SegmentedBody(nil); ok {
+			t.Error("nil request should not report SegmentedBody")
+		}
+
+		// Partially read single-segment body.
+		req, _ := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+		SetSegmentedBody(req, [][]byte{[]byte("hello")})
+		var one [1]byte
+		_, _ = req.Body.Read(one[:])
+		if _, ok := SegmentedBody(req); ok {
+			t.Error("partially read single-segment body should return ok=false")
+		}
+
+		// Partially read multi-segment body.
+		reqMulti, _ := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+		SetSegmentedBody(reqMulti, [][]byte{[]byte("he"), []byte("llo")})
+		_, _ = reqMulti.Body.Read(one[:])
+		if _, ok := SegmentedBody(reqMulti); ok {
+			t.Error("partially read multi-segment body should return ok=false")
+		}
+
+		// Replaced Body and GetBody with same ContentLength.
+		reqReplaced, _ := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+		SetSegmentedBody(reqReplaced, [][]byte{[]byte("hello")})
+		reqReplaced.Body = io.NopCloser(strings.NewReader("world"))
+		reqReplaced.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("world")), nil }
+		if _, ok := SegmentedBody(reqReplaced); ok {
+			t.Error("replaced Body+GetBody should return ok=false")
+		}
+
+		// Replaced ContentLength.
+		reqCL, _ := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+		SetSegmentedBody(reqCL, [][]byte{[]byte("hello")})
+		reqCL.ContentLength = 99
+		if _, ok := SegmentedBody(reqCL); ok {
+			t.Error("changed ContentLength should return ok=false")
+		}
+	})
+
+	t.Run("standalone_segments_reader", func(t *testing.T) {
+		a, b := []byte("ab"), []byte("cd")
+		req, _ := http.NewRequest(http.MethodPost, "http://example.invalid/", NewSegmentsReader([][]byte{a, nil, b}))
+		req.ContentLength = 4
+		segs, ok := SegmentedBody(req)
+		if !ok || len(segs) != 2 || &segs[0][0] != &a[0] || &segs[1][0] != &b[0] {
+			t.Fatalf("standalone NewSegmentsReader = (%v, %v), want exact non-empty segments", segs, ok)
+		}
+	})
 }

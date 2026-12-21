@@ -83,25 +83,34 @@ type director struct {
 	waitQueue     bool
 	evictions     *eviction.EvictionRegistry
 
-	mu         sync.Mutex
-	trusted    bool
-	headers    map[string]string
-	item       *fwkfc.EvictionItem
-	queueDone  bool
-	ends       int
-	cause      fwkrh.TerminationCause
-	grpcStatus string
-	traceID    string
-	baggage    string
+	mu            sync.Mutex
+	trusted       bool
+	headers       map[string]string
+	rawBody       []byte
+	requestSize   int
+	onRequestHook func()
+	item          *fwkfc.EvictionItem
+	queueDone     bool
+	ends          int
+	cause         fwkrh.TerminationCause
+	grpcStatus    string
+	traceID       string
+	baggage       string
 }
 
 func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.mu.Lock()
 	d.trusted = reqCtx.TrustedCaller
 	d.headers = maps.Clone(reqCtx.Request.Headers)
+	d.rawBody = reqCtx.Request.RawBody
+	d.requestSize = reqCtx.RequestSize
+	hook := d.onRequestHook
 	d.traceID = trace.SpanContextFromContext(ctx).TraceID().String()
 	d.baggage = baggage.FromContext(ctx).Member("tenant").Value()
 	d.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if d.waitQueue {
 		<-ctx.Done()
 		d.mu.Lock()
@@ -837,4 +846,130 @@ func BenchmarkReadBody(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestRoundTrip_SingleSegmentZeroCopyAndNoDuplicateBudget(t *testing.T) {
+	t.Parallel()
+	var gotBody []byte
+	var gotCL int64
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCL = r.ContentLength
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer pod.Close()
+
+	// Set RequestBodyMemoryLimit smaller than payload to prove single-segment
+	// bodies do not take a duplicate budget reservation.
+	payload := append(append([]byte(`{"model":"m","messages":[{"role":"user","content":"`), bytes.Repeat([]byte("a"), 8192)...), []byte(`"}]}`)...)
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+	eng := newEngine(t, d, engine.Config{
+		MaxRequestBodySize:     len(payload) + 1024,
+		RequestBodyMemoryLimit: 128,
+	})
+	var budgetDuringHandle int64 = -1
+	d.onRequestHook = func() {
+		budgetDuringHandle = eng.RequestBodyBudget().UsedBytes()
+	}
+
+	rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, nil)
+	require.NoError(t, err)
+	reqcommon.SetSegmentedBody(req, [][]byte{payload})
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int64(len(payload)), gotCL)
+	require.Equal(t, payload, gotBody)
+	require.Equal(t, int64(0), budgetDuringHandle, "single-segment body must not reserve duplicate body budget")
+	require.Equal(t, int64(0), eng.RequestBodyBudget().UsedBytes())
+	d.mu.Lock()
+	raw := d.rawBody
+	d.mu.Unlock()
+	require.Len(t, raw, len(payload))
+	require.Same(t, &payload[0], &raw[0], "single-segment body must alias caller slice with zero copy")
+}
+
+func TestRoundTrip_SegmentedBodyEnforcesMaxRequestBodySize(t *testing.T) {
+	t.Parallel()
+	d := &director{pod: &fwkdl.EndpointMetadata{Address: "127.0.0.1", Port: "8080"}}
+	eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 32})
+	rt := NewRoundTripper(eng, Config{})
+
+	for _, tc := range []struct {
+		name string
+		segs [][]byte
+	}{
+		{name: "single_segment", segs: [][]byte{chatBody}},
+		{name: "multi_segment", segs: [][]byte{chatBody[:16], chatBody[16:]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, nil)
+			require.NoError(t, err)
+			reqcommon.SetSegmentedBody(req, tc.segs)
+
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			require.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+		})
+	}
+}
+
+func TestRoundTrip_MultiSegmentJoinsUnderBudgetAndReplaysSegments(t *testing.T) {
+	t.Parallel()
+	var gotBody []byte
+	var gotCL int64
+	var budgetAtUpstream int64 = -1
+	var eng *engine.Engine
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		budgetAtUpstream = eng.RequestBodyBudget().UsedBytes()
+		gotCL = r.ContentLength
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer pod.Close()
+
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+	eng = newEngine(t, d, engine.Config{
+		MaxRequestBodySize:     1 << 20,
+		RequestBodyMemoryLimit: 1 << 20,
+	})
+	var budgetDuringHandle int64 = -1
+	d.onRequestHook = func() {
+		budgetDuringHandle = eng.RequestBodyBudget().UsedBytes()
+	}
+
+	rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport})
+	segs := [][]byte{
+		[]byte(`{"model":"client-model",`),
+		[]byte(`"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, nil)
+	require.NoError(t, err)
+	total := reqcommon.SetSegmentedBody(req, segs)
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, total, gotCL)
+	require.Equal(t, chatBody, gotBody)
+	require.Equal(t, total, budgetDuringHandle, "joined multi-segment body must reserve budget during parse")
+	require.Equal(t, int64(0), budgetAtUpstream, "joined copy must be released before upstream send when GetBody replays segments")
+	require.Equal(t, int64(0), eng.RequestBodyBudget().UsedBytes())
 }
