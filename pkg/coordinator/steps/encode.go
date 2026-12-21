@@ -192,12 +192,13 @@ func (s *EncodeStep) executeOne(
 	logger.V(logutil.DEFAULT).Info("sending sub-request", "path", path)
 	encodeCtx := withEncodePreTokenizedPrompt(ctx, s.gwClient, reqCtx, index, body)
 	resp, err := postToGateway(encodeCtx, logger, s.gwClient, gatewayRequest{
-		logMsg:   "sub-request body",
-		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
-		upstream: coordmetrics.UpstreamEncode,
-		path:     path,
-		body:     bodySegments,
-		headers:  gatewayHeaders(reqCtx, gateway.PhaseEncode),
+		logMsg:     "sub-request body",
+		step:       fmt.Sprintf("%s[%d]", EncodeStepName, index),
+		upstream:   coordmetrics.UpstreamEncode,
+		path:       path,
+		body:       bodySegments,
+		parsedBody: body,
+		headers:    gatewayHeaders(reqCtx, gateway.PhaseEncode),
 	})
 	if err != nil {
 		// A cancelled fan-out is reported once by the handler.

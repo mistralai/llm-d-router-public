@@ -87,22 +87,31 @@ type gatewayRequest struct {
 	// step tags the errors.
 	step string
 	// upstream labels the call's metrics.
-	upstream string
-	path     string
-	body     [][]byte
-	headers  map[string]string
+	upstream   string
+	path       string
+	body       [][]byte
+	parsedBody map[string]any
+	headers    map[string]string
 }
 
 // postToGateway sends req to the gateway and returns the response. On success
 // the caller closes the response body. An error returns a nil response, with
 // the body already closed when the status was other than 200.
 func postToGateway(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, req gatewayRequest) (*http.Response, error) {
+	bodyLen := reqcommon.SegmentsLen(req.body)
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
-		v.Info(req.logMsg, "method", "POST", "path", req.path, "bodyLen", reqcommon.SegmentsLen(req.body), "headers", httplog.RedactedHeaders(req.headers))
+		v.Info(req.logMsg, "method", "POST", "path", req.path, "bodyLen", bodyLen, "headers", httplog.RedactedHeaders(req.headers))
 	}
 
+	postCtx := ctx
+	if gwClient.IsInProcess() && req.parsedBody != nil {
+		postCtx = reqcommon.WithParsedRequestBody(ctx, &reqcommon.ParsedRequestBody{
+			Payload:  req.parsedBody,
+			WireSize: bodyLen,
+		})
+	}
 	call := coordmetrics.StartUpstreamCall(req.upstream)
-	resp, err := gwClient.PostSegments(ctx, req.path, req.body, req.headers)
+	resp, err := gwClient.PostSegments(postCtx, req.path, req.body, req.headers)
 	call.Done(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s: request: %w", req.step, err)

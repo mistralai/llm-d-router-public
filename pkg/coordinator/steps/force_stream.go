@@ -473,7 +473,8 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	}
 	// The forced body is built before the reservation because the Responses
 	// reservation includes its size (see responsesEchoBytes).
-	bodySegments, err := reqcommon.MarshalRequestBodySegments(forceStreamBody(body, shape))
+	forcedBody := forceStreamBody(body, shape)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(forcedBody)
 	if err != nil {
 		return "", false, fmt.Errorf("%s: force-stream marshal: %w", leg.step, err)
 	}
@@ -483,7 +484,7 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 		return coordmetrics.ForceStreamResultFallbackBudget, false, nil
 	}
 	sizes := forceStreamSizes{bodyLen: bodyLen, reserved: reserved, ceiling: ceiling}
-	err = executeForceStream(ctx, logger, gwClient, budget, incremental, sizes, leg, reqCtx, shape, bodySegments, parity)
+	err = executeForceStream(ctx, logger, gwClient, budget, incremental, sizes, leg, reqCtx, shape, forcedBody, bodySegments, parity)
 	if fallback, isFallback := forceStreamFallbackResult(err); isFallback {
 		// The attempt failed with nothing written to the client, so the caller's
 		// pass-through re-sends the request and the pod may run it twice.
@@ -551,7 +552,7 @@ type forceStreamSizes struct {
 // preserve a field the fold would drop. A reply that fails to reach the client is
 // a failure, not a forced success (see writeForcedResponse).
 func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, incremental bool,
-	sizes forceStreamSizes, leg forceStreamLeg, reqCtx *pipeline.RequestContext, shape sseShape, bodySegments [][]byte, parity *parityCheck) error {
+	sizes forceStreamSizes, leg forceStreamLeg, reqCtx *pipeline.RequestContext, shape sseShape, forcedBody map[string]any, bodySegments [][]byte, parity *parityCheck) error {
 	defer budget.release(leg.step, sizes.reserved)
 
 	headers := forceStreamHeaders(reqCtx)
@@ -564,8 +565,15 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", sizes.bodyLen, "headers", httplog.RedactedHeaders(headers))
 	}
 
+	postCtx := ctx
+	if gwClient.IsInProcess() && forcedBody != nil {
+		postCtx = reqcommon.WithParsedRequestBody(ctx, &reqcommon.ParsedRequestBody{
+			Payload:  forcedBody,
+			WireSize: sizes.bodyLen,
+		})
+	}
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
-	resp, err := gwClient.PostSegments(ctx, reqCtx.OriginalPath, bodySegments, headers)
+	resp, err := gwClient.PostSegments(postCtx, reqCtx.OriginalPath, bodySegments, headers)
 	call.Done(ctx)
 	if err != nil {
 		// A round trip that failed because the client left is a cancellation, so
