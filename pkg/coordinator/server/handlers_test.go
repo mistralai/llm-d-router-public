@@ -1907,6 +1907,36 @@ func TestReadRequestBody_DoesNotPreallocateDeclaredSize(t *testing.T) {
 	require.Less(t, grew, int64(readBodyInitialCap)*2, "stalled upload must not reserve the declared %d bytes", declared)
 }
 
+func TestReadRequestBody_LargeKnownLengthAvoidsRepeatedDoubling(t *testing.T) {
+	const size = 8 * config.BytesPerMB
+	payload := bytes.Repeat([]byte("a"), size)
+	maxBytes := int64(16 * config.BytesPerMB)
+
+	var r bytes.Reader
+	allocs := testing.AllocsPerRun(5, func() {
+		r.Reset(payload)
+		got, err := readRequestBody(&r, int64(len(payload)), maxBytes)
+		if err != nil || len(got) != len(payload) {
+			t.Fatalf("unexpected result: len=%d err=%v", len(got), err)
+		}
+		if cap(got) != len(payload)+1 {
+			t.Fatalf("cap = %d, want %d", cap(got), len(payload)+1)
+		}
+	})
+	// Initial readBodyInitialCap buffer + single jump to contentLength+1.
+	require.Equal(t, 2.0, allocs, "large known-length body must grow directly to contentLength+1 in one realloc")
+}
+
+func TestReadRequestBody_UnknownLengthCapsAtLimit(t *testing.T) {
+	const maxBytes = 4 * config.BytesPerMB
+	payload := bytes.Repeat([]byte("b"), maxBytes)
+
+	got, err := readRequestBody(bytes.NewReader(payload), -1, maxBytes)
+	require.NoError(t, err)
+	require.Len(t, got, maxBytes)
+	require.Equal(t, int(maxBytes)+1, cap(got), "unknown-length body at maxBytes must cap at maxBytes+1, not double to 2*maxBytes")
+}
+
 func TestHandleInference_KnownContentLengthReadErrorRecordsPartialRequestSize(t *testing.T) {
 	reg := newMetricsRegistry(t)
 

@@ -219,8 +219,10 @@ func sessionStamp(request *fwksched.InferenceRequest, engineType string, allowSt
 	if request.Body != nil {
 		payload, _ = request.Body.Payload.(fwkrequest.PayloadMap)
 	}
-	if s, found := payload[sessionIDField].(string); found && s != "" {
-		return s, false, true
+	if val, found := reqcommon.FieldValue(payload, sessionIDField); found {
+		if s, isStr := val.(string); isStr && s != "" {
+			return s, false, true
+		}
 	}
 	for key, value := range request.Headers {
 		if value != "" && strings.EqualFold(key, sessionIDHeader) {

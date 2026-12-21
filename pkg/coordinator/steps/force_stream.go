@@ -473,7 +473,8 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	}
 	// The forced body is built before the reservation because the Responses
 	// reservation includes its size (see responsesEchoBytes).
-	bodySegments, err := reqcommon.MarshalRequestBodySegments(forceStreamBody(body, shape))
+	forcedBody := forceStreamBody(body, shape)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(forcedBody)
 	if err != nil {
 		return "", false, fmt.Errorf("%s: force-stream marshal: %w", leg.step, err)
 	}
@@ -483,7 +484,7 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 		return coordmetrics.ForceStreamResultFallbackBudget, false, nil
 	}
 	sizes := forceStreamSizes{bodyLen: bodyLen, reserved: reserved, ceiling: ceiling}
-	err = executeForceStream(ctx, logger, gwClient, budget, incremental, sizes, leg, reqCtx, shape, bodySegments, parity)
+	err = executeForceStream(ctx, logger, gwClient, budget, incremental, sizes, leg, reqCtx, shape, forcedBody, bodySegments, parity)
 	if fallback, isFallback := forceStreamFallbackResult(err); isFallback {
 		// The attempt failed with nothing written to the client, so the caller's
 		// pass-through re-sends the request and the pod may run it twice.
@@ -551,7 +552,7 @@ type forceStreamSizes struct {
 // preserve a field the fold would drop. A reply that fails to reach the client is
 // a failure, not a forced success (see writeForcedResponse).
 func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, incremental bool,
-	sizes forceStreamSizes, leg forceStreamLeg, reqCtx *pipeline.RequestContext, shape sseShape, bodySegments [][]byte, parity *parityCheck) error {
+	sizes forceStreamSizes, leg forceStreamLeg, reqCtx *pipeline.RequestContext, shape sseShape, forcedBody map[string]any, bodySegments [][]byte, parity *parityCheck) error {
 	defer budget.release(leg.step, sizes.reserved)
 
 	headers := forceStreamHeaders(reqCtx)
@@ -564,8 +565,20 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", sizes.bodyLen, "headers", httplog.RedactedHeaders(headers))
 	}
 
+	postCtx := ctx
+	var sseObs *reqcommon.SSEResponseObserver
+	if gwClient.IsInProcess() {
+		if forcedBody != nil {
+			postCtx = reqcommon.WithParsedRequestBody(postCtx, &reqcommon.ParsedRequestBody{
+				Payload:  forcedBody,
+				WireSize: sizes.bodyLen,
+			})
+		}
+		sseObs = reqcommon.NewSSEResponseObserver()
+		postCtx = reqcommon.WithSSEResponseObserver(postCtx, sseObs)
+	}
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
-	resp, err := gwClient.PostSegments(ctx, reqCtx.OriginalPath, bodySegments, headers)
+	resp, err := gwClient.PostSegments(postCtx, reqCtx.OriginalPath, bodySegments, headers)
 	call.Done(ctx)
 	if err != nil {
 		// A round trip that failed because the client left is a cancellation, so
@@ -616,7 +629,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		reply = newIncrementalReply(reqCtx.ResponseWriter, upstreamHeader, reassembler)
 		onFrame = reply.flush
 	}
-	err = scanForcedResponse(resp.Body, reassembler, sizes, onFrame)
+	err = scanForcedResponseWithObserver(resp.Body, reassembler, sizes, onFrame, sseObs)
 	if reply != nil && reply.committed {
 		return finishCommitted(ctx, logger, leg.step, reqCtx, parity, reply, err)
 	}
@@ -874,6 +887,10 @@ func initialScanBuf(frameCap int) int {
 // and counts relayed content, so a flush could not lower it anyway. onFrame's
 // error ends the scan.
 func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStreamSizes, onFrame func() error) error {
+	return scanForcedResponseWithObserver(r, reassembler, sizes, onFrame, nil)
+}
+
+func scanForcedResponseWithObserver(r io.Reader, reassembler *sseReassembler, sizes forceStreamSizes, onFrame func() error, obs *reqcommon.SSEResponseObserver) error {
 	scanner := bufio.NewScanner(r)
 	// The frame cap follows the relayed-content ceiling, not the smaller one-frame
 	// reservation: an incremental reply must accept every upstream line buffered
@@ -903,6 +920,9 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 			sawDone = true
 			break
 		}
+		if obs != nil {
+			obs.RecordDataEvent()
+		}
 		var frame map[string]any
 		if err := json.Unmarshal(payload, &frame); err != nil {
 			return fmt.Errorf("force-stream: parse frame: %w", err)
@@ -911,7 +931,13 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 		// so it is caught here, before the marker could pass the partial reply off
 		// as complete.
 		if status := reqcommon.SSEPayloadErrorStatus(payload); status != 0 {
+			if obs != nil {
+				obs.RecordStreamError(status)
+			}
 			return &forceStreamUpstreamError{status: status, payload: bytes.Clone(payload)}
+		}
+		if obs != nil {
+			observeForcedFrameUsage(obs, frame)
 		}
 		reassembler.add(frame)
 		if reassembler.lossyFrame {
@@ -961,6 +987,30 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 		return errForceStreamTruncated
 	}
 	return nil
+}
+
+// observeForcedFrameUsage extracts any usage block already decoded in frame
+// (top-level usage, response.usage, or message.usage) and records it on obs
+// prior to any cached-token rewrite.
+func observeForcedFrameUsage(obs *reqcommon.SSEResponseObserver, frame map[string]any) {
+	if frame == nil {
+		return
+	}
+	eventType, _ := frame[reqcommon.FieldType].(string)
+	if block, ok := frame[reqcommon.FieldUsage].(map[string]any); ok && block != nil {
+		obs.RecordUsageBlock(block, "", eventType)
+		return
+	}
+	for _, wrapper := range []string{reqcommon.FieldResponse, reqcommon.FieldMessage} {
+		inner, ok := frame[wrapper].(map[string]any)
+		if !ok || inner == nil {
+			continue
+		}
+		if block, ok := inner[reqcommon.FieldUsage].(map[string]any); ok && block != nil {
+			obs.RecordUsageBlock(block, wrapper, eventType)
+			return
+		}
+	}
 }
 
 // writeForcedResponse encodes the reassembled reply and writes it to the client as

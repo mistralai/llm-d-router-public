@@ -91,11 +91,19 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 		return nil, fmt.Errorf("%s: parse url: %w", step, err)
 	}
 
-	proxyReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL.String(), nil)
+	bodyLen := reqcommon.SegmentsLen(bodySegments)
+	reqCtxOut := ctx
+	if gwClient.IsInProcess() && body != nil {
+		reqCtxOut = reqcommon.WithParsedRequestBody(ctx, &reqcommon.ParsedRequestBody{
+			Payload:  body,
+			WireSize: bodyLen,
+		})
+	}
+	proxyReq, err := http.NewRequestWithContext(reqCtxOut, http.MethodPost, upstreamURL.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s: creating request: %w", step, err)
 	}
-	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
+	reqcommon.SetSegmentedBody(proxyReq, bodySegments)
 	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 	for k, v := range reqCtx.PhaseRequestHeaders() {
 		proxyReq.Header.Set(k, v)
