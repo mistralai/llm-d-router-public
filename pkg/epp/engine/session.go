@@ -156,6 +156,9 @@ type SessionDeps struct {
 	ForwardInputControlHeaders  bool
 	RequestIDResponseHeader     bool
 	TraceparentResponseHeader   bool
+
+	parsedRequestReqs      parsedRequestPluginReqs
+	parsedRequestReqsReady bool
 }
 
 // RequestHeadersInput carries the transport-neutral view of incoming request headers.
@@ -345,6 +348,10 @@ type Session struct {
 // NewSession copies deps to the heap. On a request path use
 // Engine.NewSession, which shares the engine's copy.
 func NewSession(ctx context.Context, deps SessionDeps) *Session {
+	if !deps.parsedRequestReqsReady {
+		deps.parsedRequestReqs = resolveParsedRequestPluginReqs(nil, deps.Director)
+		deps.parsedRequestReqsReady = true
+	}
 	return newSession(ctx, &deps)
 }
 
@@ -957,6 +964,14 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		}
 	}
 
+	var mutatedBody []byte
+	if !sameSlice(body, s.Request.RawBody) {
+		mutatedBody = s.Request.RawBody
+	}
+	return s.completeRequestBody(ctx, mutatedBody, parseResult.SkipResponseProcessing, parseResult.OpaqueResponse, parseResult.ObserveBatchPrefill), nil
+}
+
+func (s *Session) completeRequestBody(ctx context.Context, mutatedBody []byte, skipResponse, opaqueResponse bool, observeBatchPrefill func([]byte) bool) RoutingDecision {
 	if s.HasAnswer() {
 		s.recordRequestProcessing()
 		return RoutingDecision{
@@ -966,11 +981,11 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 				GRPCCode:   codes.FailedPrecondition,
 				Headers:    s.withCorrelationHeaders(s.AnswerHeaders),
 			},
-		}, nil
+		}
 	}
 
 	if s.deps.EvictionLookup != nil && s.Request.ID != "" {
-		if parseResult.SkipResponseProcessing {
+		if skipResponse {
 			// The default Director skips RequestEvictor tracking when
 			// SkipResponseProcessing is true. Deregister defensively in case a
 			// custom Director registered an entry anyway, without binding cancel.
@@ -985,25 +1000,21 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	if s.SchedulingRequest != nil && s.SchedulingRequest.Body != nil {
 		s.ModelServerStreaming = s.SchedulingRequest.Body.Stream
 	}
-	s.opaqueResponse = parseResult.OpaqueResponse
-	s.ObserveBatchPrefill = parseResult.ObserveBatchPrefill
+	s.opaqueResponse = opaqueResponse
+	s.ObserveBatchPrefill = observeBatchPrefill
 
-	var mutatedBody []byte
-	if !sameSlice(body, s.Request.RawBody) {
-		mutatedBody = s.Request.RawBody
-	}
-	decision := s.buildRoutingDecision(ctx, s.TargetPod, mutatedBody, parseResult.SkipResponseProcessing)
+	decision := s.buildRoutingDecision(ctx, s.TargetPod, mutatedBody, skipResponse)
 	s.clearInboundRequestHeaders()
 
 	fairnessID, priority := s.extractFairnessAndPriority()
 	metrics.RecordRequestCounter(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, s.Priority)
 	metrics.RecordRequestSizes(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.RequestSize)
 
-	if parseResult.SkipResponseProcessing {
+	if skipResponse {
 		s.responseProcessingSkipped = true
 	}
 	s.recordRequestProcessing()
-	return decision, nil
+	return decision
 }
 
 func sameSlice(a, b []byte) bool {
