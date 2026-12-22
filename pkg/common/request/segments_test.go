@@ -277,7 +277,7 @@ func TestSegmentedBody(t *testing.T) {
 				var gotSegs [][]byte
 				var gotOK bool
 				rp := &httputil.ReverseProxy{
-					Director: func(*http.Request) {},
+					Rewrite: func(*httputil.ProxyRequest) {},
 					Transport: roundTripFunc(func(out *http.Request) (*http.Response, error) {
 						gotSegs, gotOK = SegmentedBody(out)
 						return &http.Response{
