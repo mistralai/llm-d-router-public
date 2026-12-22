@@ -155,12 +155,19 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath)
 
-	proxyReq, err := newDecodeProxyRequest(callCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
+	decodeCtx := callCtx
+	var sseObs *reqcommon.SSEResponseObserver
+	if s.gwClient.IsInProcess() && willScanSSEStream(reqCtx, parity) {
+		sseObs = reqcommon.NewSSEResponseObserver()
+		decodeCtx = reqcommon.WithSSEResponseObserver(decodeCtx, sseObs)
+	}
+
+	proxyReq, err := newDecodeProxyRequest(decodeCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
 	if err != nil {
 		return err
 	}
 
-	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage)
+	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage, sseObs)
 	out := serveDecode(logger, s.gwClient.Transport(), writer, proxyReq, coordmetrics.UpstreamConditionalDecode, onProbeResponse)
 
 	if err := finalize(); err != nil {

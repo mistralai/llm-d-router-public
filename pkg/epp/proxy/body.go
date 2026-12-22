@@ -166,10 +166,16 @@ type eppResponseBody struct {
 	resp     *http.Response
 	mode     engine.BodyMode
 	// hold buffers a body the engine rewrites until io.EOF.
-	hold    bool
-	pending []byte // engine output not yet returned to the caller
-	err     error  // terminal read result, io.EOF after the response ended
-	closed  bool
+	hold bool
+	// finishOnClose defers end-of-stream completion until Close so an
+	// in-process caller scanning SSE can finish processing the final chunk
+	// before EPP finalizes usage metrics.
+	finishOnClose bool
+	eof           bool
+	eofAt         time.Time
+	pending       []byte // engine output not yet returned to the caller
+	err           error  // terminal read result, io.EOF after the response ended
+	closed        bool
 	// drainBuf reads the tail that Close drains, which is whitespace or the
 	// first bytes of a payload the caller left unread.
 	drainBuf [64]byte
@@ -177,11 +183,12 @@ type eppResponseBody struct {
 
 func newResponseBody(c *call, resp *http.Response, action engine.ResponseHeaderAction) *eppResponseBody {
 	return &eppResponseBody{
-		c:        c,
-		upstream: resp.Body,
-		resp:     resp,
-		mode:     action.BodyMode,
-		hold:     action.BodyMode == engine.BodyModeBuffer && action.LengthChanges,
+		c:             c,
+		upstream:      resp.Body,
+		resp:          resp,
+		mode:          action.BodyMode,
+		hold:          action.BodyMode == engine.BodyModeBuffer && action.LengthChanges,
+		finishOnClose: action.FinishOnClose,
 	}
 }
 
@@ -203,7 +210,10 @@ func (b *eppResponseBody) Read(p []byte) (int, error) {
 		m := copy(p, out)
 		b.pending = append(b.pending, out[m:]...)
 		if err == io.EOF {
-			if b.hold {
+			if b.finishOnClose {
+				b.eof = true
+				b.eofAt = time.Now()
+			} else if b.hold {
 				// chunk returned nothing, so pending is empty.
 				b.pending = b.finish()
 			} else {
@@ -239,10 +249,19 @@ func (b *eppResponseBody) chunk(data []byte) []byte {
 // finish ends the response in the session and closes the call. It returns
 // the bytes the session still holds.
 func (b *eppResponseBody) finish() []byte {
+	return b.finishAt(time.Time{})
+}
+
+func (b *eppResponseBody) finishAt(completedAt time.Time) []byte {
 	if trailers := b.trailers(); len(trailers) > 0 {
 		b.c.sess.OnResponseTrailers(b.c.callCtx, trailers)
 	}
-	out, _ := b.c.sess.OnResponseBodyChunk(b.c.callCtx, nil, true)
+	var out []byte
+	if completedAt.IsZero() {
+		out, _ = b.c.sess.OnResponseBodyChunk(b.c.callCtx, nil, true)
+	} else {
+		out, _ = b.c.sess.OnResponseBodyCompleteAt(b.c.callCtx, completedAt)
+	}
 	if b.mode == engine.BodyModeBuffer && !b.hold {
 		out = nil
 	}
@@ -273,6 +292,9 @@ func (b *eppResponseBody) Close() error {
 	if b.err == nil && b.c.sess.Context().Err() == nil && isBlank(b.pending) {
 		b.drain()
 	}
+	if b.finishOnClose && b.eof && isBlank(b.pending) {
+		b.finishAt(b.eofAt)
+	}
 	err := b.upstream.Close()
 	b.c.end()
 	return err
@@ -290,7 +312,12 @@ func (b *eppResponseBody) drain() {
 		total += n
 		b.chunk(data)
 		if err == io.EOF {
-			b.finish()
+			if b.finishOnClose {
+				b.eof = true
+				b.eofAt = time.Now()
+			} else {
+				b.finish()
+			}
 			return
 		}
 		if err != nil {
