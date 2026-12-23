@@ -194,10 +194,12 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *handlers.R
 	return infObjective
 }
 
+const directorTracerScope = "llm-d-router/pkg/epp/requestcontrol"
+
 // HandleRequest orchestrates the request lifecycle.
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
 func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrh.InferenceRequestBody) (_ *handlers.RequestContext, err error) {
-	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
+	tracer := tracing.Tracer(directorTracerScope)
 	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(trace.SpanKindServer))
 	defer func() {
 		if err != nil {
@@ -270,9 +272,14 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	logger.V(logutil.DEBUG).Info("LLM request assembled")
 
 	// Admit may block until flow control admits the request.
-	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
+	admitCtx, admitSpan := tracer.Start(ctx, "epp.admission", trace.WithSpanKind(trace.SpanKindInternal))
+	if err := d.admissionController.Admit(admitCtx, reqCtx, priority); err != nil {
+		admitSpan.RecordError(err)
+		admitSpan.SetStatus(codes.Error, err.Error())
+		admitSpan.End()
 		return reqCtx, err
 	}
+	admitSpan.End()
 	reservationPending := false
 	reservationReleaser, hasReservationReleaser := d.admissionController.(dispatchReservationReleaser)
 	if hasReservationReleaser {
@@ -303,11 +310,15 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		}
 	}
 	// Prepare per request data by running DataProducer plugins.
-	err = d.runDataProducerPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	dpCtx, dpSpan := tracer.Start(ctx, "epp.data_producers", trace.WithSpanKind(trace.SpanKindInternal))
+	err = d.runDataProducerPlugins(dpCtx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
 	if err != nil {
+		dpSpan.RecordError(err)
+		dpSpan.SetStatus(codes.Error, err.Error())
 		// Don't fail the request if DataProducer plugins fail.
 		logger.Error(err, "failed to prepare per request data")
 	}
+	dpSpan.End()
 
 	// Run admit request plugins
 	if denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
@@ -496,7 +507,15 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins
 // for allowing plugging customized logic based on the scheduling result.
-func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestContext, result *fwksched.SchedulingResult) (*handlers.RequestContext, error) {
+func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestContext, result *fwksched.SchedulingResult) (_ *handlers.RequestContext, err error) {
+	ctx, span := tracing.Tracer(directorTracerScope).Start(ctx, "epp.prepare_request", trace.WithSpanKind(trace.SpanKindInternal))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	logger := log.FromContext(ctx)
 	if result == nil || len(result.ProfileResults) == 0 {
 		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: "results must be greater than zero"}
