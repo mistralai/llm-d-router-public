@@ -91,6 +91,19 @@ func TestGetBlockHashes(t *testing.T) {
 			blockSizeTokens: 4,
 			expectedBlocks:  0,
 		},
+		{
+			name: "skip_prefix_cache_matching",
+			request: &fwksched.InferenceRequest{
+				Body: &fwkrequest.InferenceRequestBody{
+					TokenizedRequest: &fwkrequest.TokenizedRequest{
+						Prompts: []fwkrequest.PromptTokens{{TokenIDs: []uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}},
+					},
+					SkipPrefixCacheMatching: true,
+				},
+			},
+			blockSizeTokens: 4,
+			expectedBlocks:  0,
+		},
 	}
 
 	for _, tt := range tests {

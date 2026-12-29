@@ -35,7 +35,7 @@ Requires `TokenizedPrompt` on the request from a `token-producer` that emits exa
 engine tokens (`exact_tokens: "true"`). Configure `backend: vllm` for text pools or
 `backend: passthrough` for pre-tokenized pools. EPP rejects `backend: estimate` at
 startup so byte-packed pseudo-tokens never enter the KV-block index. A request with
-no `TokenizedPrompt` is a no-op.
+no `TokenizedPrompt`, or one whose body sets `SkipPrefixCacheMatching`, is a no-op.
 
 ## Parameters
 
