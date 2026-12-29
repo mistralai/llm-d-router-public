@@ -160,6 +160,16 @@ func TestFactory_Errors(t *testing.T) {
 			wantErr: `requiredStages has unsupported stage "encode"`,
 		},
 		{
+			name:    "unsupported_ungated_stage",
+			params:  `{"detectors":["a"],"ungatedStages":["encode"]}`,
+			wantErr: `ungatedStages has unsupported stage "encode"`,
+		},
+		{
+			name:    "every_stage_ungated",
+			params:  `{"detectors":["a"],"ungatedStages":["prefill","decode"]}`,
+			wantErr: "ungatedStages must leave at least one stage gated",
+		},
+		{
 			name:    "malformed parameters",
 			params:  `{"detectors":"not-a-list"}`,
 			wantErr: "failed to unmarshal",
@@ -450,6 +460,52 @@ func TestFactory_RequiredStages(t *testing.T) {
 	none, err := MaxSaturationDetectorFactory("none", fwkplugin.StrictDecoder([]byte(`{"detectors":["a"]}`)), h)
 	require.NoError(t, err)
 	assert.Empty(t, none.(flowcontrol.RequiredStagesDetector).RequiredStages())
+}
+
+func TestFactory_UngatedStages(t *testing.T) {
+	t.Parallel()
+	h := newHandle(t)
+	h.AddPlugin("a", mockDetector("a", 0.5))
+
+	for _, tc := range []struct {
+		params string
+		want   []string
+	}{
+		{`{"detectors":["a"]}`, nil},
+		{`{"detectors":["a"],"ungatedStages":["prefill"]}`, []string{flowcontrol.SaturationStagePrefill}},
+		{`{"detectors":["a"],"requiredStages":["prefill"],"ungatedStages":["prefill"]}`, []string{flowcontrol.SaturationStagePrefill}},
+		{`{"detectors":["a"],"ungatedStages":["decode"]}`, []string{flowcontrol.SaturationStageDecode}},
+	} {
+		d, err := MaxSaturationDetectorFactory("d", fwkplugin.StrictDecoder([]byte(tc.params)), h)
+		require.NoError(t, err, tc.params)
+		assert.Equal(t, tc.want, d.(flowcontrol.UngatedStagesDetector).UngatedStages(), tc.params)
+	}
+
+	inner, err := MaxSaturationDetectorFactory("inner", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["a"],"ungatedStages":["prefill"]}`)), h)
+	require.NoError(t, err)
+	h.AddPlugin("inner", inner)
+	_, err = MaxSaturationDetectorFactory("outer", fwkplugin.StrictDecoder([]byte(`{"detectors":["inner"]}`)), h)
+	require.ErrorContains(t, err, "detectors entry inner sets ungatedStages",
+		"flow control reads ungatedStages from the detector it references only, so a nested one would have no effect")
+}
+
+// An ungated stage is still measured: the composite evaluates and exports its children for that stage.
+func TestSaturation_UngatedStageIsEvaluated(t *testing.T) {
+	t.Parallel()
+	h := newHandle(t)
+	h.AddPlugin("prefill-child", mockDetector("prefill-child", 0.9))
+	h.AddPlugin("decode-child", mockDetector("decode-child", 0.3))
+	d, err := MaxSaturationDetectorFactory("d", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["prefill-child","decode-child"],`+
+			`"stages":{"prefill-child":["prefill"],"decode-child":["decode"]},"ungatedStages":["prefill"]}`)), h)
+	require.NoError(t, err)
+	sd := d.(flowcontrol.SaturationDetector)
+
+	ctx := flowcontrol.WithSaturationStage(context.Background(), flowcontrol.SaturationStagePrefill)
+	assert.InDelta(t, 0.9, sd.Saturation(ctx, nil), 1e-9)
+	ctx = flowcontrol.WithSaturationStage(context.Background(), flowcontrol.SaturationStageDecode)
+	assert.InDelta(t, 0.3, sd.Saturation(ctx, nil), 1e-9)
 }
 
 func TestMetricsStalenessThreshold(t *testing.T) {

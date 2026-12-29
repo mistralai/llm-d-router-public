@@ -106,6 +106,7 @@ type Processor struct {
 	saturationDetector   flowcontrol.SaturationDetector
 	burstDrain           bool
 	requiredStages       []string
+	ungatedStages        []string
 	endpointCandidates   contracts.EndpointCandidates
 	usageLimitPolicy     flowcontrol.UsageLimitPolicy
 	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
@@ -207,6 +208,7 @@ func NewProcessor(
 		saturationDetector:   saturationDetector,
 		burstDrain:           reservationsBoundSaturation(saturationDetector),
 		requiredStages:       requiredStages(saturationDetector),
+		ungatedStages:        ungatedStages(saturationDetector),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,
@@ -657,6 +659,14 @@ func requiredStages(sd flowcontrol.SaturationDetector) []string {
 	return nil
 }
 
+// ungatedStages returns the stages sd declares through flowcontrol.UngatedStagesDetector, or nil.
+func ungatedStages(sd flowcontrol.SaturationDetector) []string {
+	if ungated, ok := sd.(flowcontrol.UngatedStagesDetector); ok {
+		return ungated.UngatedStages()
+	}
+	return nil
+}
+
 // dispatchCycle attempts to dispatch a single item by offering priority bands a dispatch opportunity in the
 // order chosen by the BandSelectionPolicy. It applies the configured policies for each band to select an item
 // and then attempts to dispatch it. It returns true if an item was successfully dispatched, and false
@@ -683,6 +693,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	prefill, decode := p.partitionEndpoints(pool)
 
 	saturation := -1.0
+	ungatedEvaluated := false
 	unavailable := len(pool) == 0
 	for _, part := range []struct {
 		name      string
@@ -706,6 +717,10 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		}
 		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
+		if slices.Contains(p.ungatedStages, part.name) {
+			ungatedEvaluated = true
+			continue
+		}
 		if stageSat > saturation {
 			saturation = stageSat
 		}
@@ -715,6 +730,10 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	clear(p.prefillEndpoints)
 	clear(p.decodeEndpoints)
 	clear(p.interleavedEndpoints)
+	if saturation < 0 && ungatedEvaluated {
+		// Every stage with endpoints is ungated, so nothing gates dispatch.
+		saturation = 0
+	}
 	if saturation < 0 {
 		saturation = p.saturationDetector.Saturation(ctx, pool)
 	} else {

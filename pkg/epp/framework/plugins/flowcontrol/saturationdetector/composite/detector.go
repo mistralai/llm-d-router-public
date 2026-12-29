@@ -60,6 +60,9 @@ type parameters struct {
 	// RequiredStages optionally lists the stages the pool cannot serve requests without
 	// (flowcontrol.RequiredStagesDetector).
 	RequiredStages []string `json:"requiredStages,omitempty"`
+	// UngatedStages optionally lists the stages whose saturation is measured but does not gate
+	// dispatch (flowcontrol.UngatedStagesDetector).
+	UngatedStages []string `json:"ungatedStages,omitempty"`
 }
 
 // MaxSaturationDetectorConfigParser parses the detector parameters. It is registered with
@@ -92,6 +95,15 @@ func MaxSaturationDetectorConfigParser(rawParameters *json.Decoder, _ fwkplugin.
 		if stage != flowcontrol.SaturationStagePrefill && stage != flowcontrol.SaturationStageDecode {
 			return nil, fmt.Errorf("requiredStages has unsupported stage %q", stage)
 		}
+	}
+	for _, stage := range cfg.UngatedStages {
+		if stage != flowcontrol.SaturationStagePrefill && stage != flowcontrol.SaturationStageDecode {
+			return nil, fmt.Errorf("ungatedStages has unsupported stage %q", stage)
+		}
+	}
+	if slices.Contains(cfg.UngatedStages, flowcontrol.SaturationStagePrefill) &&
+		slices.Contains(cfg.UngatedStages, flowcontrol.SaturationStageDecode) {
+		return nil, errors.New("ungatedStages must leave at least one stage gated")
 	}
 	return cfg, nil
 }
@@ -128,12 +140,17 @@ func MaxSaturationDetectorFactory(
 		if !ok {
 			return nil, fmt.Errorf("plugin %s does not implement flowcontrol.SaturationDetector", childName)
 		}
+		// Flow control reads ungated stages from the detector it references only.
+		if ungated, ok := child.(flowcontrol.UngatedStagesDetector); ok && len(ungated.UngatedStages()) > 0 {
+			return nil, fmt.Errorf("detectors entry %s sets ungatedStages, which applies only to the detector flow control references", childName)
+		}
 		children = append(children, child)
 		childStages = append(childStages, cfg.Stages[childName])
 	}
 
 	d := newDetector(name, cfg.Detectors, children, childStages, log.FromContext(handle.Context()))
 	d.requiredStages = cfg.RequiredStages
+	d.ungatedStages = cfg.UngatedStages
 	return d, nil
 }
 
@@ -148,6 +165,7 @@ var (
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 	_ flowcontrol.RequiredStagesDetector     = &detector{}
+	_ flowcontrol.UngatedStagesDetector      = &detector{}
 	_ flowcontrol.MetricsStalenessReporter   = &detector{}
 )
 
@@ -162,6 +180,7 @@ type detector struct {
 	// nil means every stage.
 	childStages    [][]string
 	requiredStages []string
+	ungatedStages  []string
 }
 
 // newDetector creates a new instance of the composite max saturation detector.
@@ -214,6 +233,11 @@ func (d *detector) RequiredStages() []string {
 		}
 	}
 	return stages
+}
+
+// UngatedStages implements flowcontrol.UngatedStagesDetector.
+func (d *detector) UngatedStages() []string {
+	return slices.Clone(d.ungatedStages)
 }
 
 // MetricsStalenessThreshold implements flowcontrol.MetricsStalenessReporter with the largest

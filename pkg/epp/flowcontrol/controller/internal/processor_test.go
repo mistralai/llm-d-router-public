@@ -83,6 +83,7 @@ type mockSaturationDetector struct {
 	ReleaseDispatchFunc             func(requestID string) bool
 	ReservationsBoundSaturationFunc func() bool
 	RequiredStagesV                 []string
+	UngatedStagesV                  []string
 }
 
 func (m *mockSaturationDetector) Saturation(ctx context.Context, candidatePods []fwkdl.Endpoint) float64 {
@@ -114,6 +115,8 @@ func (m *mockSaturationDetector) ReservationsBoundSaturation() bool {
 }
 
 func (m *mockSaturationDetector) RequiredStages() []string { return m.RequiredStagesV }
+
+func (m *mockSaturationDetector) UngatedStages() []string { return m.UngatedStagesV }
 
 // testHarness provides a unified, mock-based testing environment for the Processor. It centralizes all mock state
 // and provides helper methods for setting up tests and managing the processor's lifecycle.
@@ -149,12 +152,20 @@ type harnessOption func(*harnessConfig)
 type harnessConfig struct {
 	saturationDetector flowcontrol.SaturationDetector
 	requiredStages     []string
+	ungatedStages      []string
 }
 
 // withRequiredStages makes the harness detector declare stages through flowcontrol.RequiredStagesDetector.
 func withRequiredStages(stages ...string) harnessOption {
 	return func(c *harnessConfig) {
 		c.requiredStages = stages
+	}
+}
+
+// withUngatedStages makes the harness detector declare stages through flowcontrol.UngatedStagesDetector.
+func withUngatedStages(stages ...string) harnessOption {
+	return func(c *harnessConfig) {
+		c.ungatedStages = stages
 	}
 }
 
@@ -177,7 +188,7 @@ func newTestHarness(t testing.TB, expiryCleanupInterval time.Duration, opts ...h
 		MockRegistryDataPlane: &mocks.MockRegistryDataPlane{},
 		clock:                 testclock.NewFakeClock(time.Now()),
 		logger:                logr.Discard(),
-		saturationDetector:    &mockSaturationDetector{RequiredStagesV: cfg.requiredStages},
+		saturationDetector:    &mockSaturationDetector{RequiredStagesV: cfg.requiredStages, UngatedStagesV: cfg.ungatedStages},
 		endpointCandidates:    &mocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}},
 		startSignal:           make(chan struct{}),
 		queues:                make(map[flowcontrol.FlowKey]*mocks.MockManagedQueue),
@@ -2634,6 +2645,89 @@ func TestProcessor_RequiredStages_Dispatch(t *testing.T) {
 			assert.Equal(t, tc.wantDispatched, h.processor.dispatchCycle(t.Context()))
 		})
 	}
+}
+
+// One stage reads 1.5 and the other 0.2, so the queued item dispatches only while the saturated stage does not gate.
+// Every stage with endpoints is still exported.
+func TestProcessor_UngatedStages_Dispatch(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+	prefill, decode := flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode
+	pd := []string{bylabel.RolePrefill, bylabel.RoleDecode}
+	for _, tc := range []struct {
+		name           string
+		ungated        []string
+		required       []string
+		roles          []string
+		saturated      string
+		wantDispatched bool
+		wantSaturation map[string]float64
+	}{
+		{"none_ungated", nil, nil, pd, prefill, false,
+			map[string]float64{prefill: 1.5, decode: 0.2, "effective": 1.5}},
+		{"prefill_ungated", []string{prefill}, nil, pd, prefill, true,
+			map[string]float64{prefill: 1.5, decode: 0.2, "effective": 0.2}},
+		{"prefill_ungated_decode_saturated", []string{prefill}, nil, pd, decode, false,
+			map[string]float64{prefill: 0.2, decode: 1.5, "effective": 1.5}},
+		{"decode_ungated", []string{decode}, nil, pd, decode, true,
+			map[string]float64{prefill: 0.2, decode: 1.5, "effective": 0.2}},
+		{"prefill_ungated_interleaved_pool", []string{prefill}, nil, []string{bylabel.RolePrefillDecode}, decode, false,
+			map[string]float64{prefill: 0.2, decode: 1.5, "effective": 1.5}},
+		{"prefill_ungated_unlabeled_pool", []string{prefill}, nil, []string{""}, prefill, true,
+			map[string]float64{decode: 0.2, "effective": 0.2}},
+		{"prefill_ungated_only_stage_with_endpoints", []string{prefill}, nil, []string{bylabel.RolePrefill}, prefill, true,
+			map[string]float64{prefill: 1.5, "effective": 0}},
+		{"prefill_ungated_decode_required_and_missing", []string{prefill}, []string{decode}, []string{bylabel.RolePrefill}, prefill, false,
+			map[string]float64{prefill: 1.5, "effective": 1.0}},
+		{"prefill_ungated_and_required_and_missing", []string{prefill}, []string{prefill}, []string{bylabel.RoleDecode}, prefill, false,
+			map[string]float64{decode: 0.2, "effective": 1.0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, testCleanupTick, withRequiredStages(tc.required...), withUngatedStages(tc.ungated...))
+			// The gauge is keyed by pool, and every other harness in the package records under the default pool name.
+			h.processor.poolName = t.Name()
+			require.NoError(t, h.addQueue(testFlow).Add(h.newTestItem("item-1", testFlow, testTTL)))
+			h.endpointCandidates.Candidates = roleEndpoints(tc.roles...)
+			h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+				if flowcontrol.SaturationStageFromContext(ctx) == tc.saturated {
+					return 1.5
+				}
+				return 0.2
+			}
+			limited := -1.0
+			h.processor.usageLimitPolicy = usagelimits.NewPolicyFunc("record-saturation",
+				func(_ context.Context, saturation float64, _ []int, _ []float64) { limited = saturation })
+
+			assert.Equal(t, tc.wantDispatched, h.processor.dispatchCycle(t.Context()))
+			assert.Equal(t, tc.wantSaturation, poolSaturations(t, t.Name()))
+			assert.Equal(t, tc.wantSaturation["effective"], limited, "the usage limit policy reads the effective saturation")
+		})
+	}
+}
+
+// poolSaturations returns the llm_d_epp_flow_control_pool_saturation gauge recorded for inferencePool, keyed by the
+// stage label.
+func poolSaturations(t *testing.T, inferencePool string) map[string]float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	saturations := map[string]float64{}
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_pool_saturation" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["inference_pool"] == inferencePool {
+				saturations[labels["stage"]] = m.GetGauge().GetValue()
+			}
+		}
+	}
+	return saturations
 }
 
 // A request is queued on an empty pool at 0 s and a decode endpoint appears at 120 s. The detector reports 1.0, so

@@ -96,6 +96,11 @@ Tuning knobs, all under the `flowControl:` config section:
   admission ceiling for low-priority traffic as utilization rises, so that traffic waits in queue
   rather than being rejected; it sheds only by way of the two limits above. Configure it via
   `usageLimitPolicyPluginRef`.
+* In a pool split by role, dispatch gates on the larger of the prefill and decode saturations. A
+  stage listed in the `ungatedStages` parameter of
+  [`max-saturation-detector`](../framework/plugins/flowcontrol/saturationdetector/composite/README.md)
+  is still measured and exported but does not gate dispatch, for example to gate on decode capacity
+  alone.
 
 For example, limit each flow to 100 queued requests and 1 MiB within a band that holds up to
 1000 requests and 16 MiB:
