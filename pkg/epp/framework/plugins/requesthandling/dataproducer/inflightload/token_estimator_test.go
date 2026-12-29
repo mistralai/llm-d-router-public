@@ -80,6 +80,12 @@ func tokenizedRequest(n int) *fwksched.InferenceRequest {
 	}
 }
 
+// withInputTokenCountHint sets the body's input token count hint.
+func withInputTokenCountHint(req *fwksched.InferenceRequest, n int64) *fwksched.InferenceRequest {
+	req.Body.InputTokenCountHint = &n
+	return req
+}
+
 // requestWithBucket builds a request whose outlen-bucket attribute is set (as the
 // outlen-bucket plugin would), plus an optional client output cap.
 func requestWithBucket(bucket outlenbucket.Bucket, maxOut *int64) *fwksched.InferenceRequest {
@@ -135,6 +141,26 @@ func TestSimpleTokenEstimator_EstimateInput(t *testing.T) {
 			name:     "Several tokens",
 			request:  tokenizedRequest(7),
 			expected: 7,
+		},
+		{
+			name:     "hint_without_tokenized_prompt",
+			request:  &fwksched.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{InputTokenCountHint: ptr.To[int64](300)}},
+			expected: 300,
+		},
+		{
+			name:     "hint_with_empty_token_ids",
+			request:  withInputTokenCountHint(tokenizedRequest(0), 300),
+			expected: 300,
+		},
+		{
+			name:     "token_ids_take_precedence_over_hint",
+			request:  withInputTokenCountHint(tokenizedRequest(7), 300),
+			expected: 7,
+		},
+		{
+			name:     "negative_hint_counts_as_zero",
+			request:  withInputTokenCountHint(tokenizedRequest(0), -5),
+			expected: 0,
 		},
 	}
 

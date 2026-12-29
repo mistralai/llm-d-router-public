@@ -132,13 +132,20 @@ func NewSimpleTokenEstimator(maxOutput *int64) TokenEstimator {
 	return &SimpleTokenEstimator{MaxEstimatedOutputTokens: maxOutput}
 }
 
-// EstimateInput returns the input token count read from the tokenized prompt,
-// or 0 when no tokenization is available.
+// EstimateInput returns the input token count read from the tokenized prompt.
+// When the tokenized prompt carries no tokens it returns the body's
+// InputTokenCountHint, or 0 when neither is available.
 func (e *SimpleTokenEstimator) EstimateInput(request *fwksched.InferenceRequest) int64 {
-	if request == nil || request.Body == nil || request.Body.TokenizedRequest == nil {
+	if request == nil || request.Body == nil {
 		return 0
 	}
-	return int64(request.Body.TokenizedRequest.TokenCount())
+	if n := request.Body.TokenizedRequest.TokenCount(); n > 0 {
+		return int64(n)
+	}
+	if hint := request.Body.InputTokenCountHint; hint != nil {
+		return max(*hint, 0)
+	}
+	return 0
 }
 
 // EstimateOutputFromRequest returns the estimated output work for a request:

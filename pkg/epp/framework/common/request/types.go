@@ -154,6 +154,12 @@ type InferenceRequestBody struct {
 	// It is nil when the request was not already tokenized.
 	TokenizedRequest *TokenizedRequest `json:"-"`
 
+	// InputTokenCountHint is the prompt token count supplied by a parser or
+	// plugin that knows it without producing token IDs, for example when the
+	// model server expands media into prompt tokens. In-flight load estimation
+	// uses it when TokenizedRequest carries no prompt tokens. Nil means unknown.
+	InputTokenCountHint *int64 `json:"-"`
+
 	// MaxOutputTokens is the client-requested cap on generated output tokens,
 	// normalized across APIs (OpenAI max_tokens / max_completion_tokens, Anthropic
 	// max_tokens, Responses max_output_tokens, vLLM SamplingParams.max_tokens).
