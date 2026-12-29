@@ -1908,6 +1908,46 @@ func TestForceStream_SpentHandoff_KeepsPromptTokenIDs(t *testing.T) {
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultFallbackUnreadable), 1e-9)
 }
 
+// TestForceStream_SpentHandoff_KeepsKVTransferLimits verifies that the recompute
+// pass-through drops the spent handoff but keeps the caller's KV offloading
+// limits, which do not depend on it.
+func TestForceStream_SpentHandoff_KeepsKVTransferLimits(t *testing.T) {
+	const passthroughReply = `{"request_id":"g","choices":[{"index":0,"token_ids":[1,2,3]}]}`
+	var calls []spentHandoffCall
+	server := spentHandoffServer(t, "data: not-json\n\n", passthroughReply, &calls)
+	defer server.Close()
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+	step, err := newForcedDecodeStep(t, gateway.New(config.GatewayConfig{Address: server.URL}), "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.NIXL})
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-spent-handoff-limits",
+		OriginalPath: reqcommon.PathVLLMGenerate,
+		Model:        "llama-3",
+		KVTransferParams: map[string]any{
+			reqcommon.FieldRemoteBlockIDs: []any{1, 2},
+			reqcommon.FieldRemoteEngineID: "prefill-pod-a",
+		},
+		Body: map[string]any{
+			"model": "llama-3", "stream": false,
+			"token_ids":                     []any{1},
+			"sampling_params":               map[string]any{"max_tokens": 8},
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"max_offload_tokens":0}`),
+		},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	require.NoError(t, step.(*DecodeStep).Execute(context.Background(), reqCtx))
+	require.Len(t, calls, 2, "a forced attempt, then one recompute pass-through")
+	forced, _ := calls[0].kvParams.(map[string]any)
+	require.Equal(t, float64(0), forced[reqcommon.FieldMaxOffloadTokens], "the forced attempt carries the caller's limit")
+	require.Equal(t, map[string]any{reqcommon.FieldMaxOffloadTokens: float64(0)}, calls[1].kvParams,
+		"the pass-through keeps only the caller's limit, not the spent handoff")
+}
+
 // TestForceStream_SharedStorage_FallbackKeepsKVParams verifies the recompute is
 // limited to a one-shot handoff. A kv-shared-storage decode body sets
 // do_remote_prefill but names no blocks, since the decode pod re-reads the shared

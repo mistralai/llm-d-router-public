@@ -661,6 +661,25 @@ func coerceParamsMap(logger logr.Logger, v any, label string) map[string]any {
 	}
 }
 
+// kvTransferLimitFields are the kv_transfer_params fields that cap the KV a
+// request loads from and stores to the offloading tiers.
+var kvTransferLimitFields = [...]string{reqcommon.FieldMaxLoadTokens, reqcommon.FieldMaxOffloadTokens}
+
+// copyKVTransferLimits copies the kvTransferLimitFields of the caller's
+// kv_transfer_params in body into params. The KV connectors build each leg's
+// kv_transfer_params from scratch, so a limit the caller set would otherwise not
+// reach the worker. The server keeps the caller's kv_transfer_params only under
+// the trustCaller sanitization policy.
+func copyKVTransferLimits(params, body map[string]any) {
+	value, _ := reqcommon.FieldValue(body, reqcommon.FieldKVTransferParams)
+	caller, _ := value.(map[string]any)
+	for _, field := range kvTransferLimitFields {
+		if limit, ok := caller[field]; ok {
+			params[field] = limit
+		}
+	}
+}
+
 // parseTokenIDs converts a JSON-unmarshalled []any of numeric elements to
 // token IDs (see reqcommon.ParseTokenIDs). The returned error wraps
 // pipeline.ErrBadRequest.

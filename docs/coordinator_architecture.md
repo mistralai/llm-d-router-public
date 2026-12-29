@@ -430,8 +430,12 @@ On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messa
 client token IDs in place of the chat template.
 With `server.body_fields_sanitization_policy: reject`, a text request that carries one of
 these fields gets HTTP 400 (the default is `strip`). Setting `trustCaller` preserves
-caller-supplied fields when a trusted ingress sits in front of the coordinator. The token
-routes keep client token IDs under `strip` and `reject`.
+caller-supplied fields when a trusted ingress sits in front of the coordinator. Under
+`trustCaller`, the KV connector still writes the `kv_transfer_params` of each HTTP prefill
+and decode request, and the coordinator copies the caller's `max_load_tokens` and
+`max_offload_tokens` into it. These vLLM fields cap the tokens a request loads from and
+stores to the KV offloading tiers. The token routes keep client token IDs under `strip`
+and `reject`.
 
 The coordinator strips `x-data-parallel-rank` from HTTP inference and passthrough
 requests under `strip` and `reject`. It preserves the header under `trustCaller`.

@@ -200,6 +200,11 @@ const (
 	// FieldDisaggPrefillDPRank is the SGLang request field naming the data-parallel
 	// rank of the prefill worker in a P/D pair.
 	FieldDisaggPrefillDPRank = "disagg_prefill_dp_rank"
+
+	// vLLM per-request KV offloading limits, carried inside kv_transfer_params.
+	// They cap the tokens a request loads from and stores to the offloading tiers.
+	FieldMaxLoadTokens    = "max_load_tokens"    //#nosec G101 -- request field name, not a credential
+	FieldMaxOffloadTokens = "max_offload_tokens" //#nosec G101 -- request field name, not a credential
 )
 
 // Role values, the strings a message's FieldRole takes.
