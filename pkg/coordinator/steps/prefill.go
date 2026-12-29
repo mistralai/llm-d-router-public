@@ -425,6 +425,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		return nil, nil, err
 	}
 	kvParams := s.kv.PreparePrefillKVParams(ctx, reqCtx)
+	copyKVTransferLimits(kvParams, reqCtx.Body)
 
 	switch format {
 	case reqcommon.APITypeChatCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:

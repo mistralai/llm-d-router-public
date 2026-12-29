@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -1273,6 +1274,99 @@ func TestEncodeToDecode_ECTransferParamsFlow(t *testing.T) {
 			require.NotNil(t, decodeBody)
 			require.Equal(t, wantEC, decodeBody[reqcommon.FieldECTransferParams])
 			require.Equal(t, noRemoteKV, decodeBody[reqcommon.FieldKVTransferParams])
+		})
+	}
+}
+
+// TestKVTransferLimits_FlowFromCallerToPrefillAndDecode verifies that the
+// max_load_tokens and max_offload_tokens a trusted caller sets in
+// kv_transfer_params reach both the prefill and the decode worker on every KV
+// connector and format, while the connector still owns its handoff fields.
+func TestKVTransferLimits_FlowFromCallerToPrefillAndDecode(t *testing.T) {
+	nixlPrefillResponse := map[string]any{reqcommon.FieldKVTransferParams: map[string]any{
+		reqcommon.FieldRemoteBlockIDs: []any{float64(1)},
+		reqcommon.FieldRemoteEngineID: "engine-a",
+		reqcommon.FieldRemoteHost:     "10.0.0.42",
+		reqcommon.FieldRemotePort:     float64(5600),
+	}}
+	tests := []struct {
+		name            string
+		kvConnector     string
+		path            string
+		body            map[string]any
+		prefillResponse map[string]any
+		prefillHeader   string
+	}{
+		{name: "nixl chat", kvConnector: kv.NIXL, path: reqcommon.PathChatCompletions, prefillResponse: nixlPrefillResponse,
+			body: map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hello"}}}},
+		{name: "nixl completions", kvConnector: kv.NIXL, path: reqcommon.PathCompletions, prefillResponse: nixlPrefillResponse,
+			body: map[string]any{"prompt": "hello"}},
+		{name: "nixl generate", kvConnector: kv.NIXL, path: reqcommon.PathVLLMGenerate, prefillResponse: nixlPrefillResponse,
+			body: map[string]any{"token_ids": []any{1, 2}}},
+		{name: "shared storage chat", kvConnector: kv.SharedStorage, path: reqcommon.PathChatCompletions, prefillResponse: map[string]any{},
+			body: map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hello"}}}},
+		{name: "offloading chat", kvConnector: kv.Offloading, path: reqcommon.PathChatCompletions, prefillResponse: map[string]any{}, prefillHeader: "10.0.0.7:7779",
+			body: map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hello"}}}},
+		{name: "none chat", kvConnector: kv.None, path: reqcommon.PathChatCompletions, prefillResponse: map[string]any{},
+			body: map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hello"}}}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var prefillKV, decodeKV map[string]any
+			gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var parsed map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&parsed); err != nil {
+					http.Error(w, "bad json", http.StatusBadRequest)
+					return
+				}
+				switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+				case gateway.PhasePrefill:
+					prefillKV, _ = parsed[reqcommon.FieldKVTransferParams].(map[string]any)
+					if tc.prefillHeader != "" {
+						w.Header().Set(routing.KVCachePrefillHeader, tc.prefillHeader)
+					}
+					_ = json.NewEncoder(w).Encode(tc.prefillResponse)
+				case gateway.PhaseDecode:
+					decodeKV, _ = parsed[reqcommon.FieldKVTransferParams].(map[string]any)
+					_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{}})
+				default:
+					http.Error(w, "unexpected phase", http.StatusNotFound)
+				}
+			}))
+			defer gwServer.Close()
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
+			stepParams := map[string]any{ParamKVConnector: tc.kvConnector}
+			prefillStep, err := NewPrefillStep(gwClient, stepParams)
+			require.NoError(t, err)
+			decodeStep, err := NewDecodeStep(gwClient, stepParams)
+			require.NoError(t, err)
+
+			body := map[string]any{
+				"model": "llama-3",
+				// The server keeps the caller's kv_transfer_params undecoded.
+				reqcommon.FieldKVTransferParams: json.RawMessage(`{"max_load_tokens":0,"max_offload_tokens":64,"remote_host":"10.9.9.9"}`),
+			}
+			maps.Copy(body, tc.body)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "test-kv-limits",
+				OriginalPath:     tc.path,
+				Model:            "llama-3",
+				TokenIDs:         []uint32{1, 2},
+				KVTransferParams: map[string]any{},
+				Body:             body,
+				ResponseWriter:   httptest.NewRecorder(),
+			}
+
+			require.NoError(t, prefillStep.Execute(t.Context(), reqCtx))
+			require.NoError(t, decodeStep.Execute(t.Context(), reqCtx))
+
+			for leg, params := range map[string]map[string]any{"prefill": prefillKV, "decode": decodeKV} {
+				require.Equal(t, float64(0), params[reqcommon.FieldMaxLoadTokens], "%s kv_transfer_params %v", leg, params)
+				require.Equal(t, float64(64), params[reqcommon.FieldMaxOffloadTokens], "%s kv_transfer_params %v", leg, params)
+				require.NotEqual(t, "10.9.9.9", params[reqcommon.FieldRemoteHost], "%s must not carry the caller's handoff fields", leg)
+			}
 		})
 	}
 }

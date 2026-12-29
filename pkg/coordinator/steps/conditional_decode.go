@@ -269,10 +269,12 @@ func (s *ConditionalDecodeStep) prepareBody(reqCtx *pipeline.RequestContext) (ma
 	switch format {
 	case reqcommon.APITypeChatCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:
 		// The client's chat-completions, responses, or messages body is
-		// forwarded as-is. The server drops any client kv_transfer_params, so
-		// this map holds only the IDs.
+		// forwarded as-is. With the rendered IDs, kv_transfer_params holds only
+		// the IDs and the caller's KV offloading limits.
 		if sendsPromptTokenIDs(s.forwardTokenIDs, reqCtx, format) {
-			body[reqcommon.FieldKVTransferParams] = map[string]any{reqcommon.FieldPromptTokenIDs: reqCtx.TokenIDs}
+			kvParams := map[string]any{reqcommon.FieldPromptTokenIDs: reqCtx.TokenIDs}
+			copyKVTransferLimits(kvParams, reqCtx.Body)
+			body[reqcommon.FieldKVTransferParams] = kvParams
 		}
 	case reqcommon.APITypeCompletions:
 		if forwardsCompletionsTokenIDs(reqCtx) {

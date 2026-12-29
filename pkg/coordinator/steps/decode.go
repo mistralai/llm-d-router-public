@@ -171,10 +171,16 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 				// reply is slower but correct.
 				if sent && !kvHandoffReplaySafe(s.kv) {
 					logger.V(logutil.DEFAULT).Info("force-stream failed and its KV block handoff is spent; decode will recompute the prompt", "result", result)
-					// The rendered IDs do not depend on the handoff, so they stay.
+					// The rendered IDs and the caller's KV offloading limits do not
+					// depend on the handoff, so they stay.
 					if kvParams, _ := reqCtx.Body[reqcommon.FieldKVTransferParams].(map[string]any); kvParams != nil {
+						kept := make(map[string]any)
 						if ids, ok := kvParams[reqcommon.FieldPromptTokenIDs]; ok {
-							reqCtx.Body[reqcommon.FieldKVTransferParams] = map[string]any{reqcommon.FieldPromptTokenIDs: ids}
+							kept[reqcommon.FieldPromptTokenIDs] = ids
+						}
+						copyKVTransferLimits(kept, reqCtx.Body)
+						if len(kept) > 0 {
+							reqCtx.Body[reqcommon.FieldKVTransferParams] = kept
 						} else {
 							delete(reqCtx.Body, reqcommon.FieldKVTransferParams)
 						}
@@ -262,6 +268,7 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 		if sendsPromptTokenIDs(s.forwardTokenIDs, reqCtx, format) {
 			kvParams[reqcommon.FieldPromptTokenIDs] = reqCtx.TokenIDs
 		}
+		copyKVTransferLimits(kvParams, reqCtx.Body)
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeSGLangGenerate:
 		if s.kv.Name() != kv.SGLang {
@@ -269,11 +276,13 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 		}
 		maps.Copy(reqCtx.Body, kvParams)
 	case reqcommon.APITypeVLLMGenerate:
+		copyKVTransferLimits(kvParams, reqCtx.Body)
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:
 		if reqCtx.SGLangHTTPPrefillStream != nil && s.kv.Name() == kv.SGLang {
 			maps.Copy(reqCtx.Body, kvParams)
 		} else {
+			copyKVTransferLimits(kvParams, reqCtx.Body)
 			reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 		}
 		if forwardsCompletionsTokenIDs(reqCtx) {

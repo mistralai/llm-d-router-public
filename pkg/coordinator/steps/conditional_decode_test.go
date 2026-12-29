@@ -420,6 +420,28 @@ func TestConditionalDecodeStep_PromptTokenIDsInKVParams(t *testing.T) {
 	}
 }
 
+// TestConditionalDecodeStep_PromptTokenIDsKeepKVTransferLimits verifies that
+// replacing kv_transfer_params with the rendered IDs keeps the caller's KV
+// offloading limits and drops its other fields.
+func TestConditionalDecodeStep_PromptTokenIDsKeepKVTransferLimits(t *testing.T) {
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), map[string]any{ParamForwardPromptTokenIDs: true})
+	require.NoError(t, err)
+	callerKV := json.RawMessage(`{"max_load_tokens":0,"max_offload_tokens":64,"do_remote_prefill":true}`)
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		TokenIDs:     []uint32{1, 2, 3},
+		Body:         map[string]any{"model": testModelName, reqcommon.FieldKVTransferParams: callerKV},
+	}
+	body, err := step.(*ConditionalDecodeStep).prepareBody(reqCtx)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{
+		reqcommon.FieldPromptTokenIDs:   []uint32{1, 2, 3},
+		reqcommon.FieldMaxLoadTokens:    float64(0),
+		reqcommon.FieldMaxOffloadTokens: float64(64),
+	}, body[reqcommon.FieldKVTransferParams])
+	require.Equal(t, callerKV, reqCtx.Body[reqcommon.FieldKVTransferParams], "prepareBody must not write to reqCtx.Body")
+}
+
 func TestConditionalDecodeStep_ForwardPromptTokenIDs_RejectsNonBool(t *testing.T) {
 	_, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), map[string]any{ParamForwardPromptTokenIDs: "yes"})
 	require.Error(t, err)

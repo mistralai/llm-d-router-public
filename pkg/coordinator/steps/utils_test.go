@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -156,6 +157,36 @@ const (
 	testMetadataA = "bWV0YS1h"
 	testMetadataB = "bWV0YS1i"
 )
+
+func TestCopyKVTransferLimits(t *testing.T) {
+	limits := map[string]any{reqcommon.FieldMaxLoadTokens: float64(0), reqcommon.FieldMaxOffloadTokens: float64(64)}
+	for _, tc := range []struct {
+		name   string
+		caller any
+		want   map[string]any
+	}{
+		{name: "raw object", caller: json.RawMessage(`{"max_load_tokens":0,"max_offload_tokens":64,"remote_host":"h"}`), want: limits},
+		{name: "decoded object", caller: map[string]any{reqcommon.FieldMaxLoadTokens: float64(0), reqcommon.FieldMaxOffloadTokens: float64(64), reqcommon.FieldRemoteHost: "h"}, want: limits},
+		{name: "one limit", caller: json.RawMessage(`{"max_offload_tokens":0}`), want: map[string]any{reqcommon.FieldMaxOffloadTokens: float64(0)}},
+		{name: "no limits", caller: json.RawMessage(`{"remote_host":"h"}`), want: map[string]any{}},
+		{name: "null", caller: json.RawMessage(`null`), want: map[string]any{}},
+		{name: "not an object", caller: json.RawMessage(`[1]`), want: map[string]any{}},
+		{name: "malformed", caller: json.RawMessage(`{`), want: map[string]any{}},
+		{name: "absent", want: map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{}
+			if tc.caller != nil {
+				body[reqcommon.FieldKVTransferParams] = tc.caller
+			}
+			params := map[string]any{}
+			copyKVTransferLimits(params, body)
+			if !reflect.DeepEqual(params, tc.want) {
+				t.Fatalf("params = %v, want %v", params, tc.want)
+			}
+		})
+	}
+}
 
 func TestReadErrorBody_CapsOversizedBody(t *testing.T) {
 	body := readErrorBody(strings.NewReader(strings.Repeat("a", maxErrorBodySize*4)))
