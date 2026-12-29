@@ -354,7 +354,7 @@ func TestConfig_OrderPlugins_WithResponders(t *testing.T) {
 }
 
 // TestConfig_Validate_RequestOverrideProducers covers the startup check that at
-// most one RequestHeaderProcessor declares PriorityKey or TenantKey in Produces().
+// most one RequestHeaderProcessor declares ObjectiveKey, PriorityKey or TenantKey in Produces().
 // Two producers would mean the last one in execution order silently wins.
 func TestConfig_Validate_RequestOverrideProducers(t *testing.T) {
 	priority := func(name string) *hookPlugin {
@@ -362,6 +362,9 @@ func TestConfig_Validate_RequestOverrideProducers(t *testing.T) {
 	}
 	tenant := func(name string) *hookPlugin {
 		return &hookPlugin{name: name, produces: map[fwkplugin.DataKey]any{fwkrh.TenantKey: ""}}
+	}
+	objective := func(name string) *hookPlugin {
+		return &hookPlugin{name: name, produces: map[fwkplugin.DataKey]any{fwkrh.ObjectiveKey: ""}}
 	}
 	both := func(name string) *hookPlugin {
 		return &hookPlugin{name: name, produces: map[fwkplugin.DataKey]any{
@@ -398,6 +401,13 @@ func TestConfig_Validate_RequestOverrideProducers(t *testing.T) {
 			},
 		},
 		{
+			name:    "two_objective_key_producers",
+			plugins: []fwkplugin.Plugin{objective("aaa"), objective("bbb")},
+			wantErrs: []string{
+				"requesthandling.ObjectiveKey is declared in Produces() by more than one RequestHeaderProcessor (aaa/mock, bbb/mock)",
+			},
+		},
+		{
 			name:    "duplicate_of_both_keys_reports_both",
 			plugins: []fwkplugin.Plugin{both("aaa"), both("bbb")},
 			wantErrs: []string{
@@ -426,7 +436,7 @@ func TestConfig_Validate_RequestOverrideProducers(t *testing.T) {
 	}{
 		{
 			name:    "one_producer_of_each_key",
-			plugins: []fwkplugin.Plugin{priority("aaa"), tenant("bbb")},
+			plugins: []fwkplugin.Plugin{priority("aaa"), tenant("bbb"), objective("ccc")},
 		},
 		{
 			name:    "one_plugin_producing_both_keys",

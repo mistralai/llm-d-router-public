@@ -223,11 +223,11 @@ type Director struct {
 	warnedCoordinatorStrip atomic.Uint32
 }
 
-// getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
-func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestContext) *apixv1.InferenceObjective {
-	infObjective := d.datastore.ObjectiveGet(reqCtx.ObjectiveKey)
+// getInferenceObjective fetches the named inferenceObjective from the datastore otherwise creates a new one.
+func (d *Director) getInferenceObjective(ctx context.Context, objectiveKey string) *apixv1.InferenceObjective {
+	infObjective := d.datastore.ObjectiveGet(objectiveKey)
 	if infObjective == nil {
-		log.FromContext(ctx).V(logutil.VERBOSE).Info("No associated InferenceObjective found, using default", "objectiveKey", reqCtx.ObjectiveKey)
+		log.FromContext(ctx).V(logutil.VERBOSE).Info("No associated InferenceObjective found, using default", "objectiveKey", objectiveKey)
 		infObjective = &apixv1.InferenceObjective{
 			Spec: apixv1.InferenceObjectiveSpec{
 				Priority: &d.defaultPriority,
@@ -299,7 +299,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// timed-out producer can still read it.
 	d.streamUsageRequestIfNeeded(reqCtx, inferenceRequestBody)
 
-	infObjective := d.getInferenceObjective(ctx, reqCtx)
+	infObjective := d.getInferenceObjective(ctx, reqCtx.ObjectiveKey)
 	priority := int(*infObjective.Spec.Priority)
 	reqCtx.Priority = priority
 	requestObjectives := fwksched.RequestObjectives{Priority: priority}
@@ -349,6 +349,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	tenantFromKey, err := d.runRequestHeaderProcessors(ctx, reqCtx.SchedulingRequest)
 	if err != nil {
 		return reqCtx, err
+	}
+	if objectiveKey, ok := fwksched.ReadRequestAttribute[string](reqCtx.SchedulingRequest, fwkrh.ObjectiveKey); ok && objectiveKey != "" {
+		reqCtx.ObjectiveKey = objectiveKey
 	}
 	// A RequestHeaderProcessor may set the priority through PriorityKey (e.g. a QoS class
 	// downgrade); admission, metrics, logs and the body priority rewrite all follow it.
@@ -1676,6 +1679,7 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 	// The fairness-ID header takes precedence over a produced TenantKey.
 	hadHeaderTenant := request.FairnessID != ""
 	tenantFromKey := false
+	appliedObjective := ""
 	for _, plugin := range d.requestControlPlugins.requestHeaderPlugins {
 		name := plugin.TypedName()
 		if debugEnabled {
@@ -1690,6 +1694,8 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 		if err := violations.Write(); err != nil {
 			return tenantFromKey, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("RequestHeader %q failed: %w", name.String(), err).Error()}
 		}
+		// Before the declared overrides, so a produced PriorityKey takes precedence.
+		appliedObjective = d.applyDeclaredObjective(ctx, request, appliedObjective)
 		if applyDeclaredOverrides(logger, request, hadHeaderTenant) {
 			tenantFromKey = true
 		}
@@ -1698,6 +1704,27 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 		}
 	}
 	return tenantFromKey, nil
+}
+
+// applyDeclaredObjective seeds the request priority from the InferenceObjective a
+// RequestHeaderProcessor selected through ObjectiveKey. applied is the objective already
+// resolved for this request; an unchanged name is not looked up again. It returns the
+// objective it applied, or applied when it applied none.
+func (d *Director) applyDeclaredObjective(ctx context.Context, request *fwksched.InferenceRequest, applied string) string {
+	v, ok := request.GetAttribute(fwkrh.ObjectiveKey)
+	if !ok {
+		return applied
+	}
+	objectiveKey, ok := v.(string)
+	if !ok {
+		log.FromContext(ctx).Info("Warning: ignoring a request objective that is not a string", "dataKey", fwkrh.ObjectiveKey.String(), "type", fmt.Sprintf("%T", v))
+		return applied
+	}
+	if objectiveKey == "" || objectiveKey == applied {
+		return applied
+	}
+	request.Objectives.Priority = int(*d.getInferenceObjective(ctx, objectiveKey).Spec.Priority)
+	return objectiveKey
 }
 
 // applyDeclaredOverrides copies the priority and tenant that RequestHeaderProcessors produced

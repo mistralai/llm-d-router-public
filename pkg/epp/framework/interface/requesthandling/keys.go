@@ -18,16 +18,24 @@ package requesthandling
 
 import "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 
-// The keys below let a RequestHeaderProcessor change the request priority and
-// tenant that flow control uses. A processor declares the key in Produces() and
-// writes it with PutAttribute. After each processor the Director copies the
-// value onto the request, so later processors and flow control see it. Writing
-// the request fields directly has no effect: each processor works on a copy.
-// The keys carry no producer name, so any plugin may produce them. At most one
-// RequestHeaderProcessor may declare each key in Produces(): the EPP rejects a
-// configuration with two producers at startup, since the last one to run would
-// otherwise win silently.
+// The keys below let a RequestHeaderProcessor change the request objective,
+// priority and tenant that flow control uses. A processor declares the key in
+// Produces() and writes it with PutAttribute. After each processor the Director
+// copies the value onto the request, so later processors and flow control see
+// it. Writing the request fields directly has no effect: each processor works
+// on a copy. The keys carry no producer name, so any plugin may produce them.
+// At most one RequestHeaderProcessor may declare each key in Produces(): the
+// EPP rejects a configuration with two producers at startup, since the last one
+// to run would otherwise win silently.
 var (
+	// ObjectiveKey holds the string name of the InferenceObjective that
+	// replaces the one the request named in the objective header. The Director
+	// resolves the named objective and seeds Objectives.Priority from it, so a
+	// processor can derive the objective from request metadata or map a
+	// client-facing name onto a pool-local one. A PriorityKey produced by any
+	// processor takes precedence over that priority. An empty name keeps the
+	// requested objective.
+	ObjectiveKey = plugin.NewDataKey("request-objective", "")
 	// PriorityKey holds the int priority that replaces Objectives.Priority.
 	// It is also a ceiling on a resolved band (the "resolved-band" attribute):
 	// when a processor publishes a band, the Director applies the lower of the

@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -5251,7 +5252,7 @@ func (m *observingRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
 }
 
 func (m *observingRequestHeaderPlugin) Consumes() fwkplugin.DataDependencies {
-	return fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}}
+	return fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{fwkrh.ObjectiveKey: "", fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}}
 }
 
 func (m *observingRequestHeaderPlugin) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
@@ -5263,6 +5264,15 @@ func (m *observingRequestHeaderPlugin) RequestHeader(_ context.Context, request 
 // runOverrideRequest runs one request with the given headers through a director whose only
 // RequestHeader processors are plugins.
 func runOverrideRequest(t *testing.T, headers map[string]string, plugins ...fwkrh.RequestHeaderProcessor) (
+	*RequestContext, *priorityCapturingAdmissionController, error) {
+	t.Helper()
+	return runObjectiveRequest(t, headers, "", nil, plugins...)
+}
+
+// runObjectiveRequest is runOverrideRequest for a request that names objectiveKey, served by a
+// datastore that holds objectives.
+func runObjectiveRequest(t *testing.T, headers map[string]string, objectiveKey string,
+	objectives []*apixv1.InferenceObjective, plugins ...fwkrh.RequestHeaderProcessor) (
 	*RequestContext, *priorityCapturingAdmissionController, error) {
 	t.Helper()
 	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
@@ -5277,6 +5287,9 @@ func runOverrideRequest(t *testing.T, headers map[string]string, plugins ...fwkr
 		},
 	}
 	dir, ctx := newSinglePodDirector(t, result)
+	for _, objective := range objectives {
+		dir.datastore.(datastore.Datastore).ObjectiveSet(objective)
+	}
 	admission := &priorityCapturingAdmissionController{}
 	dir.admissionController = admission
 	dir.requestControlPlugins = *NewConfig().WithRequestHeaderPlugins(plugins...)
@@ -5291,8 +5304,9 @@ func runOverrideRequest(t *testing.T, headers map[string]string, plugins ...fwkr
 		allHeaders[k] = v
 	}
 	reqCtx := &RequestContext{
-		Request: &Request{ID: "test-override", Headers: allHeaders, RawBody: body},
-		Parser:  openai.NewOpenAIParser(),
+		Request:      &Request{ID: "test-override", Headers: allHeaders, RawBody: body},
+		Parser:       openai.NewOpenAIParser(),
+		ObjectiveKey: objectiveKey,
 	}
 	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
 	require.NoError(t, err)
@@ -5378,6 +5392,89 @@ func TestDirector_LaterRequestHeaderPluginSeesDeclaredOverrides(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, -7, observer.priority)
 	assert.Equal(t, "team-a", observer.fairnessID)
+}
+
+// objectiveRequestHeaderPlugin selects an InferenceObjective through ObjectiveKey.
+type objectiveRequestHeaderPlugin struct {
+	objective string
+}
+
+func (m *objectiveRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: "objective", Type: "mock-objective"}
+}
+
+func (m *objectiveRequestHeaderPlugin) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{fwkrh.ObjectiveKey: ""}
+}
+
+func (m *objectiveRequestHeaderPlugin) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
+	request.PutAttribute(fwkrh.ObjectiveKey, m.objective)
+	return nil
+}
+
+// TestDirector_RequestHeaderPluginSelectsObjective verifies that an objective produced through
+// ObjectiveKey replaces the one the request named, and that a priority produced through
+// PriorityKey takes precedence over it whichever processor runs first.
+func TestDirector_RequestHeaderPluginSelectsObjective(t *testing.T) {
+	objectives := []*apixv1.InferenceObjective{
+		fwkapix.MakeV1InferenceObjective("premium").Priority(2).ObjRef(),
+		fwkapix.MakeV1InferenceObjective("pool-a-premium").Priority(5).ObjRef(),
+	}
+	declared := func() *overrideRequestHeaderPlugin {
+		return &overrideRequestHeaderPlugin{name: "override", priority: ptr.To(-7)}
+	}
+
+	tests := []struct {
+		name             string
+		plugins          []fwkrh.RequestHeaderProcessor
+		wantObjectiveKey string
+		wantPriority     int
+	}{
+		{
+			name:             "selected objective sets the priority",
+			plugins:          []fwkrh.RequestHeaderProcessor{&objectiveRequestHeaderPlugin{objective: "pool-a-premium"}},
+			wantObjectiveKey: "pool-a-premium",
+			wantPriority:     5,
+		},
+		{
+			name:             "empty objective keeps the requested one",
+			plugins:          []fwkrh.RequestHeaderProcessor{&objectiveRequestHeaderPlugin{}},
+			wantObjectiveKey: "premium",
+			wantPriority:     2,
+		},
+		{
+			name:             "unknown objective falls back to the default priority",
+			plugins:          []fwkrh.RequestHeaderProcessor{&objectiveRequestHeaderPlugin{objective: "missing"}},
+			wantObjectiveKey: "missing",
+			wantPriority:     0,
+		},
+		{
+			name:             "declared priority produced earlier wins",
+			plugins:          []fwkrh.RequestHeaderProcessor{declared(), &objectiveRequestHeaderPlugin{objective: "pool-a-premium"}},
+			wantObjectiveKey: "pool-a-premium",
+			wantPriority:     -7,
+		},
+		{
+			name:             "declared priority produced later wins",
+			plugins:          []fwkrh.RequestHeaderProcessor{&objectiveRequestHeaderPlugin{objective: "pool-a-premium"}, declared()},
+			wantObjectiveKey: "pool-a-premium",
+			wantPriority:     -7,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			observer := &observingRequestHeaderPlugin{}
+			plugins := append(slices.Clone(tc.plugins), observer)
+			reqCtx, admission, err := runObjectiveRequest(t, nil, "premium", objectives, plugins...)
+			require.NoError(t, err)
+			require.True(t, admission.called)
+			assert.Equal(t, tc.wantObjectiveKey, reqCtx.ObjectiveKey)
+			assert.Equal(t, tc.wantPriority, admission.priority)
+			assert.Equal(t, tc.wantPriority, reqCtx.Priority)
+			assert.Equal(t, tc.wantPriority, reqCtx.SchedulingRequest.Objectives.Priority)
+			assert.Equal(t, tc.wantPriority, observer.priority, "a later processor sees the resolved priority")
+		})
+	}
 }
 
 // TestDirector_RequestHeaderPluginDirectFieldWritesAreIgnored verifies that a processor cannot

@@ -140,11 +140,11 @@ func (c *Config) WithRequestHeaderPlugins(plugins ...fwkrh.RequestHeaderProcesso
 }
 
 // Validate rejects a configuration in which more than one RequestHeaderProcessor
-// declares the same request-override key in Produces(). The Director copies the
-// value of PriorityKey and TenantKey onto the request after every processor runs,
-// so with two producers the last processor in execution order wins and reordering
-// the plugins silently changes the result. Failing at config load makes that an
-// explicit error instead.
+// declares the same request-override key in Produces(). The Director applies
+// ObjectiveKey, PriorityKey and TenantKey to the request after every processor
+// runs, so with two producers the last processor in execution order wins and
+// reordering the plugins silently changes the result. Failing at config load
+// makes that an explicit error instead.
 //
 // Call Validate after OrderPlugins so the processors named in an error are listed
 // in the order they actually run.
@@ -154,6 +154,7 @@ func (c *Config) Validate() error {
 		label string
 		key   plugin.DataKey
 	}{
+		{"requesthandling.ObjectiveKey", fwkrh.ObjectiveKey},
 		{"requesthandling.PriorityKey", fwkrh.PriorityKey},
 		{"requesthandling.TenantKey", fwkrh.TenantKey},
 	} {
