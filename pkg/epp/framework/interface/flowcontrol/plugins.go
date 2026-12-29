@@ -228,6 +228,20 @@ type RequiredStagesDetector interface {
 	RequiredStages() []string
 }
 
+// UngatedStagesDetector is an optional interface for a SaturationDetector configured with stages
+// whose saturation is measured but does not gate dispatch.
+//
+// The flow controller evaluates and exports the saturation of an ungated stage as for any other
+// stage, and leaves it out of the effective saturation that the UsageLimitPolicy, the
+// BandSelectionPolicy and reclamation read. When every stage with endpoints is ungated, the
+// effective saturation is 0. A required stage (RequiredStagesDetector) that has no endpoints gates
+// dispatch whether or not it is ungated. UngatedStages is queried once at processor initialization.
+type UngatedStagesDetector interface {
+	// UngatedStages returns the ungated stages, each SaturationStagePrefill or
+	// SaturationStageDecode.
+	UngatedStages() []string
+}
+
 // MetricsStalenessReporter is an optional interface for a SaturationDetector that treats endpoint
 // metrics older than a threshold as stale.
 //

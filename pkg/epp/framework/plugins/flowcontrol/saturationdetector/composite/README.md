@@ -26,6 +26,7 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `detectors` (`[]string`): Names of the child saturation detector plugins to combine. Each entry must reference a plugin that implements `SaturationDetector`. The config loader instantiates the referenced plugins before the composite, so their position in the plugins list does not matter. Missing, duplicate, or wrong-type references are rejected at startup. At least one entry is required.
 - `stages` (`map[string][]string`, optional): Restricts children to pipeline stages (`prefill`, `decode`), keyed by the child's entry in `detectors`. A child without an entry is evaluated for every stage. When flow control evaluates a stage, children scoped to other stages are skipped, and a stage with no child in scope reports 0, so it does not gate dispatch. Every child is evaluated when the endpoints are not partitioned by stage. Entries that are not listed in `detectors`, name no stage, or name an unsupported stage are rejected at startup. Stage scoping applies to pool-level `Saturation` only. Per-endpoint `Filter` behavior is unchanged wherever the child is listed in scheduling profiles
 - `requiredStages` (`[]string`, optional): Stages (`prefill`, `decode`) the pool cannot serve requests without. Flow control skips a stage that has no endpoints and keeps dispatching to the rest of the pool. While a listed stage has no endpoints and the pool has others, flow control handles the pool as one with no endpoints: dispatch is gated, queued requests wait on `noEndpointRequestTTL`, and a request shed in that state returns 503. A pool that is not split by role has no prefill endpoints, so `prefill` must not be listed there. A child `max-saturation-detector` contributes the stages it lists. An unsupported stage is rejected at startup.
+- `ungatedStages` (`[]string`, optional): Stages (`prefill`, `decode`) whose saturation is measured but does not gate dispatch. Flow control still evaluates a listed stage and exports it in `flow_control_pool_saturation` and, per child, in `flow_control_detector_saturation`, but leaves it out of the `effective` saturation that priority-band usage limits, band selection and eviction read. While every stage that has endpoints is listed, the effective saturation is 0. A listed stage that is also in `requiredStages` still gates dispatch while it has no endpoints. A pool that is not split by role has only a decode stage, so listing `decode` there turns off saturation gating. Listing both stages or an unsupported stage is rejected at startup. Only the detector that `flowControl.saturationDetector` references can set it: a child `max-saturation-detector` that sets it is rejected. The admission check used while flow control is disabled and `prefix-cache-aware-admitter` evaluate every stage.
 
 ## Example
 
@@ -47,6 +48,32 @@ plugins:
 flowControl:
   saturationDetector:
     pluginRef: pool-saturation
+```
+
+To gate dispatch on decode capacity alone in a P/D pool while still exporting prefill load:
+
+```yaml
+plugins:
+- name: decode-concurrency
+  type: concurrency-detector
+  parameters:
+    maxConcurrency: 32
+- name: prefill-concurrency
+  type: concurrency-detector
+  parameters:
+    concurrencyMode: tokens
+    maxTokenConcurrency: 65536
+- name: pd-saturation
+  type: max-saturation-detector
+  parameters:
+    detectors: [decode-concurrency, prefill-concurrency]
+    stages:
+      decode-concurrency: [decode]
+      prefill-concurrency: [prefill]
+    ungatedStages: [prefill]
+flowControl:
+  saturationDetector:
+    pluginRef: pd-saturation
 ```
 
 A complete P/D configuration using this plugin is in [`test/e2e/artifacts/config/pd-hybrid-saturation-epp-config.yaml`](../../../../../../../test/e2e/artifacts/config/pd-hybrid-saturation-epp-config.yaml).

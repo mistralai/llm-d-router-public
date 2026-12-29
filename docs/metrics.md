@@ -1395,7 +1395,9 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Labels:** `inference_pool`, `stage`
 *   **Description:** Pool saturation signal gating dispatch. The `stage` label partitions by
     pipeline role: `prefill` and `decode` are per-stage signals, `effective` is
-    `max(prefill, decode)` and is the value used for gating. In monolithic deployments (no role
+    `max(prefill, decode)` and is the value used for gating. A stage listed in the
+    `max-saturation-detector` `ungatedStages` parameter keeps its per-stage series and is left out
+    of `effective`. In monolithic deployments (no role
     labels) all endpoints land in the decode stage. 1.0 is the gating set point; values above 1.0
     indicate the magnitude of oversubscription past it (deliberately not clamped). An empty pool
     reads as 1.0, and with the default utilization detector, endpoints with missing or stale
