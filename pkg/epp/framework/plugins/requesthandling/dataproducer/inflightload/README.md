@@ -10,6 +10,7 @@ Tracks real-time in-flight request and token counts per endpoint by hooking into
 
 ## Behavior
 
+- **Input Tokens**: The prompt length is the token count of `TokenizedRequest`. When it carries no prompt tokens, the producer uses `InputTokenCountHint`, which a request parser or plugin can set when it knows the count but not the token IDs. Without token IDs no prefix cache match is found, so the whole count is charged as uncached.
 - **Prefix Cache Discounting** uses `PrefixCacheMatchInfo` to subtract cached tokens from the prompt length. Cached blocks in CPU and GPU memory count equally. When `token-producer` publishes a calibrated `TokenizedRequest.PromptTokenScale` (via `estimate.calibratePromptTokens`), the producer applies it once after any prefix subtraction, including for `KVGrowthTokens`.
     - Endpoints without an `llm-d.ai/engine-type` label default to vLLM. Endpoints labeled with another engine keep the discount.
     - For vLLM, the producer inspects JSON request bodies and charges the full prompt for `prompt_logprobs` or `prompt_logprob_token_ids` (Generate only). This also applies to Completions with `echo` and `logprobs`, and non-streaming Chat Completions with `echo`. Beam search keeps the discount.
