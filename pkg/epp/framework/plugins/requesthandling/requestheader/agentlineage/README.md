@@ -53,7 +53,7 @@ The tenant part is percent-encoded (`%` becomes `%25`, `/` becomes `%2F`) so the
 
 - `scheduling.InferenceRequest.Headers` — read-only lookup of the headers above (built-in defaults plus any from `additionalSessionHeaders` / `additionalParentHeaders`). Keys are expected lowercase (Envoy normalizes inbound headers).
 - `scheduling.InferenceRequest.FairnessID` — read-only: the fairness-ID header value, or the `request-tenant` a RequestHeader processor produced for a request without one, used as the node map's tenant scope. The plugin never rewrites it.
-- `scheduling.InferenceRequest.Objectives.Priority` — read-only: the seeded objective priority the Director resolved before request header processors run, or the `request-priority` a RequestHeader processor that ran before this plugin produced.
+- `scheduling.InferenceRequest.Objectives.Priority` — read-only: the seeded objective priority the Director resolved before request header processors run, the priority of the `request-objective` a RequestHeader processor that ran before this plugin selected, or the `request-priority` such a processor produced.
 - `scheduling.InferenceRequest` attribute `"request-tenant"` (`string`), optional — declared so the plugin runs after any processor that produces it; the Director has already copied it into `FairnessID`.
 - the `x-llm-d-inference-objective` header (or its deprecated alias `x-gateway-inference-objective`) — read-only: its presence marks an explicit objective, which selects `min(explicit, parent band)` for a parented child.
 
