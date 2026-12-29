@@ -69,7 +69,7 @@ type mmPromptContent struct {
 func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 	request *scheduling.InferenceRequest, format kvblock.CacheFormat,
 ) ([][]kvblock.BlockHash, []*mmPromptContent, []int, error) {
-	if request == nil || request.Body == nil {
+	if request == nil || request.Body == nil || request.Body.SkipPrefixCacheMatching {
 		return nil, nil, nil, nil
 	}
 	tp := request.Body.TokenizedRequest

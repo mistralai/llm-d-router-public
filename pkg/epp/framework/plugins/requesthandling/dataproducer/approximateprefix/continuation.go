@@ -64,13 +64,14 @@ func (p *dataProducer) recordTokenBackend(attrs map[string]string) error {
 }
 
 // continuationPrompt returns the prompt text of a request whose generated
-// text can be indexed: a non-streamed /v1/completions request with one string
-// prompt, echo disabled, and token IDs equal to the estimate encoding of that
+// text can be indexed: a non-streamed /v1/completions request that does not
+// skip prefix cache matching, with one string prompt, echo disabled, and token
+// IDs equal to the estimate encoding of that
 // text, which excludes token IDs supplied by the client or a parser. Only then
 // do the keys of prompt+completion match the keys a later request carrying
 // that text computes.
 func continuationPrompt(request *fwksched.InferenceRequest) (string, bool) {
-	if request == nil || request.Body == nil || request.Body.Stream {
+	if request == nil || request.Body == nil || request.Body.Stream || request.Body.SkipPrefixCacheMatching {
 		return "", false
 	}
 	c := request.Body.Completions

@@ -146,6 +146,12 @@ type InferenceRequestBody struct {
 	RawBody []byte `json:"-"`
 	// RenderRequest bypasses token production while retaining model routing.
 	RenderRequest bool `json:"-"`
+	// SkipPrefixCacheMatching stops prefix cache producers from hashing and
+	// matching the prompt. A parser or plugin sets it when the token IDs do not
+	// identify the prompt content, for example when media is referenced by
+	// placeholder tokens without content hashes. Token IDs still count toward
+	// load.
+	SkipPrefixCacheMatching bool `json:"-"`
 	// Stream indicates whether the request specifies a streaming response (e.g., via a stream field).
 	// This typically implies the model server's response will be streamed.
 	Stream bool `json:"-"`

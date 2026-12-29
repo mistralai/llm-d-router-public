@@ -470,6 +470,11 @@ func TestContinuationNotIndexed(t *testing.T) {
 			},
 			completion: completion, cause: fwkrh.TerminationCauseNatural,
 		},
+		{
+			name:       "skip_prefix_cache_matching",
+			mutate:     func(r *fwksched.InferenceRequest) { r.Body.SkipPrefixCacheMatching = true },
+			completion: completion, cause: fwkrh.TerminationCauseNatural,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

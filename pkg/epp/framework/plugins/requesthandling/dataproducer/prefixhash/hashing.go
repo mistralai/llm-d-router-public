@@ -78,6 +78,10 @@ func GetBlockHashesWithPromptTokens(ctx context.Context, request *scheduling.Inf
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Request or request data is nil, skipping hashing")
 		return nil, nil
 	}
+	if request.Body.SkipPrefixCacheMatching {
+		log.FromContext(ctx).V(logutil.DEBUG).Info("Prefix cache matching disabled for request, skipping hashing")
+		return nil, nil
+	}
 
 	tp := request.Body.TokenizedRequest
 	if tp == nil || tp.TokenCount() == 0 {

@@ -974,6 +974,33 @@ func TestProduce_EmptyTokenizedRequest_NoOp(t *testing.T) {
 	require.NoError(t, p.Produce(ctx, req, testEndpoints))
 }
 
+func TestProduce_SkipPrefixCacheMatching_NoOp(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	endpoints := freshEndpoints()
+	idx := &fakeKVCacheIndexer{
+		computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			t.Fatalf("ComputeBlockKeysFromTokens must not be called when prefix cache matching is skipped")
+			return nil, nil
+		},
+		index: &fakeKVBlockIndex{},
+	}
+	p := newProducerWithIndexer(ctx, idx)
+
+	req := &scheduling.InferenceRequest{
+		RequestID:   "req-skip",
+		TargetModel: "test-model",
+		Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest:        &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: []uint32{1, 2, 3, 4}}}},
+			SkipPrefixCacheMatching: true,
+		},
+	}
+	require.NoError(t, p.Produce(ctx, req, endpoints))
+	for _, endpoint := range endpoints {
+		_, published := endpoint.Get(p.dk)
+		require.False(t, published)
+	}
+}
+
 func TestProduce_MultiPromptEmptyBlockKeys_NoOp(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	endpoints := freshEndpoints()
